@@ -619,6 +619,8 @@ public static class ProcessSuspenderApp
                     if (Handles.TryGetValue(pid, out h))
                     {
                         RestoreEcoLocked(pid, h);
+                        if (!Throttled.Contains(pid))
+                            lastRestoreAt[pid] = DateTime.UtcNow;
                         Log("[ECO-RESTORE] " + DescribeProcess(pid) + " (pid " + pid
                             + ") - whitelisted in never-suspend list");
                     }
@@ -901,6 +903,8 @@ public static class ProcessSuspenderApp
                 if (Handles.TryGetValue(pid, out h))
                 {
                     RestoreEcoLocked(pid, h);
+                    if (!Throttled.Contains(pid))
+                        lastRestoreAt[pid] = DateTime.UtcNow;
                     Log("[ECO-RESTORE] " + DescribeProcess(pid) + " (pid " + pid + ")");
                 }
                 else
@@ -978,6 +982,7 @@ public static class ProcessSuspenderApp
                 if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgPid);
                 releaseOriginPid = originSwitchPid;
                 releaseFgBefore = fgPid;
+                releaseZeroAt = DateTime.MinValue;
                 releaseAt = DateTime.UtcNow;
                 releasePending = true;
                 try { wakeEvent.Set(); } catch { }
@@ -999,8 +1004,10 @@ public static class ProcessSuspenderApp
     /// - foreground unchanged (or transient): ambiguous. If the gesture started
     ///   on the only locked target (user was leaving it), an ambiguous landing
     ///   means they stayed away: keep it frozen. Otherwise (switching toward a
-    ///   frozen target) resume it immediately when the shell reports no
-    ///   foreground at all (activation stuck), or once the conservative
+    ///   frozen target) resume it once the shell has reported no foreground
+    ///   for ReleaseNoFgMs (activation stuck; a bare NULL transient, which
+    ///   every ordinary switch passes through, is ignored so the target never
+    ///   blips), or once the conservative
     ///   ReleaseAmbiguousMs grace expires for every other transient. No
     ///   foreground yank: the shell owns the switch, and forcing the target
     ///   forward used to replace the window the user actually picked. Suspend
@@ -1071,23 +1078,41 @@ public static class ProcessSuspenderApp
         }
 
         // Switching toward a frozen target. No foreground at all is the shell
-        // failing to activate the suspended window - resume immediately so the
-        // switch lands without the grace delay. If the landing turns out to be
+        // failing to activate the suspended window - but every ordinary switch
+        // also passes through a NULL foreground while the shell swaps windows
+        // (~10-50ms), so resume only once that NULL has persisted: if a real
+        // window takes the foreground first, the "committed elsewhere" verdict
+        // above wins and the target never blips. If the landing turns out to be
         // another app after all, the normal defocus path re-suspends the target;
         // no window is ever brought forward.
         if (fgPid == 0)
         {
+            if (releaseZeroAt == DateTime.MinValue) releaseZeroAt = DateTime.UtcNow;
+            if ((DateTime.UtcNow - releaseZeroAt).TotalMilliseconds < ReleaseNoFgMs) return;
             releasePending = false;
+            releaseZeroAt = DateTime.MinValue;
             if (IsEcoMode()) return;
             try { ResumeSuspended("no-foreground switch release"); } catch { }
             return;
         }
+        // A visible foreground again: any earlier NULL was transient.
+        releaseZeroAt = DateTime.MinValue;
 
         // Any other ambiguous state (unchanged origin, explorer teardown) keeps
         // the conservative grace: a clear "elsewhere" verdict arrives within
         // ~10-100ms and wins first.
         if ((DateTime.UtcNow - releaseAt).TotalMilliseconds < ReleaseAmbiguousMs) return;
         releasePending = false;
+        releaseZeroAt = DateTime.MinValue;
+        // A stable foreground that is neither the pre-switch window nor the
+        // origin nor a target: the shell did activate a window (explorer,
+        // shell-hosted UWP, teardown), so the switch went elsewhere. The target
+        // stays frozen - no blip.
+        if (fgPid != releaseFgBefore && fgPid != releaseOriginPid && !locked.Contains((int)fgPid))
+        {
+            try { Log("[INPUT] switch committed elsewhere (shell landing, no resume)"); } catch { }
+            return;
+        }
         if (IsEcoMode()) return; // running anyway: unchanged fg means not the game
         try { ResumeSuspended("ambiguous switch release"); } catch { }
     }
@@ -1170,8 +1195,16 @@ public static class ProcessSuspenderApp
     private static DateTime releaseAt = DateTime.MinValue;
     // Ambiguous-release grace: with no landing yet, wait this long after Alt-up
     // before resuming (lets a clear "switched elsewhere" verdict arrive first).
-    // A "no foreground" reading skips this wait (activation is stuck).
     private const int ReleaseAmbiguousMs = 300;
+    // A "no foreground" reading means stuck activation (switching toward the
+    // frozen target) only once it persists: every ordinary switch also passes
+    // through a NULL foreground for ~10-50ms while the shell swaps windows,
+    // and resuming on the first such reading made every Alt+Tab blip the
+    // target (it resumed, then the defocus path froze it again).
+    private const int ReleaseNoFgMs = 120;
+    // First NULL foreground seen during the current release (DateTime.MinValue
+    // = no NULL seen since the last visible reading).
+    private static DateTime releaseZeroAt = DateTime.MinValue;
 
     /// <summary>Hook-safe snapshot of the about-to-be-left foreground (see above).</summary>
     public static void NoteModifierHeld()
@@ -1324,6 +1357,9 @@ public static class ProcessSuspenderApp
             if (!isSwitch) return;
             mouseSwitching = true;
             lastSwitchActivity = DateTime.UtcNow;
+            // Mid Alt+Tab an ambiguous taskbar hit (button not identifiable) must
+            // not wake the game: the switch release decides whether it lands on it.
+            if (kbdSwitching && match.StartsWith("fallback", StringComparison.Ordinal)) return;
             ResumeTargetsAsync("mouse click on target/taskbar (" + match + " at " + x + "," + y + ")");
             return;
         }

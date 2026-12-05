@@ -129,10 +129,11 @@ app's window or settings do can delay system input):
   worker checks where the shell actually landed: on the game, it is resumed; on another app,
   nothing happens (the game stays frozen - true zero); switching away from the game and leaving
   it ambiguous (desktop/shell) keeps it frozen, while switching toward it resumes the frozen
-  game immediately if the shell reports no foreground (activation is stuck), otherwise after a
-  300 ms grace, so the switch can land. Process Suspender never changes which window
-  is in front - Alt+Tab always lands exactly where you pointed it. Browsing the switcher with
-  Alt held keeps the game frozen.
+  game once the shell has reported no foreground for ~120 ms (activation is stuck; a bare
+  transient NULL, which every ordinary switch passes through, is ignored so switching between
+  other apps never blips the target), otherwise after a 300 ms grace, so the switch can land.
+  Process Suspender never changes which window is in front - Alt+Tab always lands exactly
+  where you pointed it. Browsing the switcher with Alt held keeps the game frozen.
 - The same happens when you click the game's **taskbar button** or directly over the
   game window. Clicks are detected with a fast cached check so the mouse never lags;
   only the target's own button wakes it - clicks on other apps, the tray, clock or
