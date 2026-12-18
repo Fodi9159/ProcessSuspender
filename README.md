@@ -108,6 +108,18 @@ alone until it exits; a newly started instance can be detected again. Turning th
 unlocks and resumes all auto-locked games (manual locks stay). Auto-locked games are not saved
 to `LockedProcesses` - they are re-detected on the next run.
 
+Startup and display-mode switches are protected, for manual and auto locks alike:
+
+- A target is not suspended until it has been in the foreground and then lost it (a real
+  defocus), so a game that launches in the background while it loads is left alone no matter
+  how long the load takes. There is no launch-time limit.
+- When the bound window changes shape (style, visibility or bounds while not minimized) or is
+  recreated, suspension is held for 3 seconds after the last change. The hold restarts on
+  every change, so a game that keeps rearranging or switching display mode through a long
+  load is never suspended mid-switch even if focus briefly leaves it.
+- Auto-locked games follow the process's new window when it is recreated or takes focus. While
+  the window is gone the lock waits up to 5 seconds for the replacement and never suspends.
+
 ## Never suspend list
 
 Some processes must never be frozen - suspending Windows Explorer freezes the whole

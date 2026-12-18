@@ -185,6 +185,7 @@ public static class ProcessSuspenderApp
     }
 
     private const int GWL_STYLE = -16;
+    private const int GWL_EXSTYLE = -20;
     private const uint GW_OWNER = 4;
     private const int WS_CAPTION = 0x00C00000;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -217,6 +218,15 @@ public static class ProcessSuspenderApp
     // the window still answers messages. Suspending mid-transition leaves the
     // taskbar button icon blank/hung (Windows 11), recovered only on resume.
     private const int MinimizeSuspendDelayMs = 300;
+    // Games open a windowed splash first and take a while to initialize and
+    // switch to fullscreen/borderless. No launch-age timer is used: a target is
+    // held until it has actually been foreground once (Armed), a target is held
+    // for WindowTransitionGraceMs after the LAST shape change of its window (so
+    // the hold extends for as long as a loading game keeps rearranging or
+    // switching display mode), and a lock whose window vanished waits
+    // RebindWaitMs for the replacement window while the process is still running.
+    private const int WindowTransitionGraceMs = 3000;
+    private const int RebindWaitMs = 5000;
     private static readonly Dictionary<IntPtr, DateTime> minSeenAt = new Dictionary<IntPtr, DateTime>(); // StateLock
     private static DateTime pendingMinSuspendAt = DateTime.MinValue; // worker thread
     // Handle tier tracking: a PROCESS_MINIMAL fallback handle cannot set
@@ -272,6 +282,23 @@ public static class ProcessSuspenderApp
         // True when added by auto game detection (not persisted, removed when
         // the app is disabled or auto-detection is turned off).
         public bool Auto;
+        // Set the first time the target is foreground after being locked. Nothing
+        // is suspended before that: suspension is triggered by a real defocus
+        // (foreground was on the target, then left it), never by a target that
+        // simply has not come to the front yet while it is still launching.
+        public bool Armed;
+        // Last observed shape of the bound window (see TrackWindowShape).
+        public bool GeometryInit;
+        public long LastStyle;
+        public long LastExStyle;
+        public RECT LastRect;
+        public bool LastVisible;
+        public bool LastIconic;
+        // Last non-minimize shape change of the bound window, or a rebind (UTC).
+        public DateTime LastWindowChangeAt;
+        // Set while the bound HWND is gone and the target is waiting for the
+        // process's replacement window. Not MinValue = waiting (never suspend).
+        public DateTime HwndDeadSince;
     }
     private static readonly List<WindowTarget> WindowTargets = new List<WindowTarget>();
     // Auto-detected game lock scanning.
@@ -2947,14 +2974,19 @@ public static class ProcessSuspenderApp
         catch { return false; }
     }
 
-    private static long GetWindowStyleSafe(IntPtr hwnd)
+    private static long GetWindowLongSafe(IntPtr hwnd, int index)
     {
         try
         {
-            IntPtr v = IntPtr.Size == 8 ? GetWindowLongPtr64(hwnd, GWL_STYLE) : GetWindowLong32(hwnd, GWL_STYLE);
+            IntPtr v = IntPtr.Size == 8 ? GetWindowLongPtr64(hwnd, index) : GetWindowLong32(hwnd, index);
             return v.ToInt64();
         }
         catch { return 0; }
+    }
+
+    private static long GetWindowStyleSafe(IntPtr hwnd)
+    {
+        return GetWindowLongSafe(hwnd, GWL_STYLE);
     }
 
     /// <summary>True when the process has a 3D graphics API loaded (D3D/OpenGL/Vulkan). Cached per process instance.</summary>
@@ -3457,34 +3489,183 @@ public static class ProcessSuspenderApp
     private static void RefreshWindowTargets()
     {
         List<WindowTarget> dead = new List<WindowTarget>();
+        DateTime now = DateTime.UtcNow;
+        IntPtr fgHwnd = IntPtr.Zero;
+        uint fgPid = 0;
+        try
+        {
+            fgHwnd = GetForegroundWindow();
+            if (fgHwnd != IntPtr.Zero) GetWindowThreadProcessId(fgHwnd, out fgPid);
+        }
+        catch { }
         lock (StateLock)
         {
             for (int i = WindowTargets.Count - 1; i >= 0; i--)
             {
-                if (HasPidBeenReused((int)WindowTargets[i].Pid))
+                WindowTarget t = WindowTargets[i];
+                if (HasPidBeenReused((int)t.Pid))
                 {
-                    WindowTarget reused = WindowTargets[i];
-                    Log("[WARN] Locked pid " + reused.Pid + " was reused - removing stale lock.");
-                    if (reused.ChildrenLive) DropChildrenOf((int)reused.Pid);
-                    minSeenAt.Remove(reused.Hwnd);
+                    Log("[WARN] Locked pid " + t.Pid + " was reused - removing stale lock.");
+                    if (t.ChildrenLive) DropChildrenOf((int)t.Pid);
+                    minSeenAt.Remove(t.Hwnd);
                     WindowTargets.RemoveAt(i);
-                    DropHandleLocked((int)reused.Pid);
+                    DropHandleLocked((int)t.Pid);
                     continue;
                 }
-                if (!IsWindow(WindowTargets[i].Hwnd))
+                bool boundAlive = IsWindow(t.Hwnd);
+                if (boundAlive && t.HwndDeadSince != DateTime.MinValue)
                 {
-                    dead.Add(WindowTargets[i]);
-                    WindowTarget d = WindowTargets[i];
-                    if (d.ChildrenLive) DropChildrenOf((int)d.Pid);
-                    minSeenAt.Remove(d.Hwnd);
-                    WindowTargets.RemoveAt(i);
-                    DropHandleLocked((int)d.Pid);
+                    // A marked-dead HWND is valid again only if it still belongs to
+                    // the locked process (a recycled handle may belong to another app).
+                    uint ownerPid;
+                    if (GetWindowThreadProcessId(t.Hwnd, out ownerPid) == 0 || ownerPid != t.Pid)
+                        boundAlive = false;
                 }
+                if (boundAlive)
+                {
+                    if (t.HwndDeadSince != DateTime.MinValue)
+                    {
+                        // The bound window came back: resume normal shape tracking.
+                        t.HwndDeadSince = DateTime.MinValue;
+                        t.GeometryInit = false;
+                        t.LastWindowChangeAt = now;
+                    }
+                    if (t.Auto)
+                    {
+                        // Follow the window the game is actually using: the foreground
+                        // window of its process, or another visible window when the
+                        // bound one went hidden (it kept its splash window around).
+                        if (fgHwnd != IntPtr.Zero && fgPid == t.Pid && fgHwnd != t.Hwnd
+                            && IsBindableWindow(fgHwnd, t.Pid))
+                        {
+                            RebindWindowLocked(t, fgHwnd, now);
+                            continue;
+                        }
+                        if (!IsWindowVisible(t.Hwnd))
+                        {
+                            IntPtr hiddenRepl = FindReplacementWindow(t.Pid, t.Hwnd);
+                            if (hiddenRepl != IntPtr.Zero)
+                            {
+                                RebindWindowLocked(t, hiddenRepl, now);
+                                continue;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // The bound HWND is gone. Games often destroy their window to build
+                // a new one for a display-mode switch: follow the process's window
+                // instead of dropping the lock. While no window exists, the target
+                // is held (never suspended) for up to RebindWaitMs while the same
+                // process instance is still running.
+                IntPtr repl = FindReplacementWindow(t.Pid, IntPtr.Zero);
+                if (repl != IntPtr.Zero)
+                {
+                    RebindWindowLocked(t, repl, now);
+                    continue;
+                }
+                if (t.HwndDeadSince == DateTime.MinValue)
+                {
+                    t.HwndDeadSince = now;
+                    minSeenAt.Remove(t.Hwnd);
+                    Log("[INFO] Locked window of " + DescribeProcess((int)t.Pid) + " (pid " + t.Pid
+                        + ") is gone - waiting for its replacement window.");
+                }
+                if (IsProcessInstanceAlive(t) && (now - t.HwndDeadSince).TotalMilliseconds < RebindWaitMs)
+                    continue;
+                dead.Add(t);
+                if (t.ChildrenLive) DropChildrenOf((int)t.Pid);
+                minSeenAt.Remove(t.Hwnd);
+                WindowTargets.RemoveAt(i);
+                DropHandleLocked((int)t.Pid);
             }
         }
         foreach (WindowTarget d in dead)
             Log("[WARN] Locked window closed: " + DescribeProcess((int)d.Pid) + " (pid " + d.Pid + "). Removed from locked set.");
         if (dead.Count > 0) PersistLockedProcesses();
+    }
+
+    /// <summary>
+    /// Points the target at another window of the same process (the game
+    /// recreated its window or switched to a new one). Caller holds StateLock.
+    /// The new window gets a transition grace and fresh shape tracking, because
+    /// it was bound mid display-mode switch or while still being built.
+    /// </summary>
+    private static void RebindWindowLocked(WindowTarget t, IntPtr newHwnd, DateTime now)
+    {
+        if (t.Hwnd == newHwnd && t.HwndDeadSince == DateTime.MinValue) return;
+        minSeenAt.Remove(t.Hwnd);
+        t.Hwnd = newHwnd;
+        t.HwndDeadSince = DateTime.MinValue;
+        t.GeometryInit = false;
+        t.LastWindowChangeAt = now;
+        Log("[INFO] Rebound locked window " + DescribeProcess((int)t.Pid) + " (pid " + t.Pid
+            + ") to \"" + GetWindowTitle(newHwnd) + "\".");
+    }
+
+    /// <summary>True when hwnd is a visible, titled, unowned top-level window of pid.</summary>
+    private static bool IsBindableWindow(IntPtr hwnd, uint pid)
+    {
+        try
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+            if (GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return false;
+            uint wpid;
+            if (GetWindowThreadProcessId(hwnd, out wpid) == 0 || wpid != pid) return false;
+            return GetWindowTitle(hwnd).Length > 0;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Best bindable top-level window of pid (non-minimized first, then largest),
+    /// excluding excludeHwnd; IntPtr.Zero when the process has none.
+    /// </summary>
+    private static IntPtr FindReplacementWindow(uint pid, IntPtr excludeHwnd)
+    {
+        IntPtr best = IntPtr.Zero;
+        int bestArea = -1;
+        bool bestIconic = true;
+        try
+        {
+            EnumWindows(delegate(IntPtr h, IntPtr lp)
+            {
+                if (h == excludeHwnd) return true;
+                if (!IsBindableWindow(h, pid)) return true;
+                RECT r;
+                GetWindowRect(h, out r);
+                int area = Math.Max(0, r.Right - r.Left) * Math.Max(0, r.Bottom - r.Top);
+                bool iconic = IsIconic(h);
+                if (best == IntPtr.Zero || (bestIconic && !iconic) || (bestIconic == iconic && area > bestArea))
+                {
+                    best = h;
+                    bestArea = area;
+                    bestIconic = iconic;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return best;
+    }
+
+    /// <summary>True when the locked process instance (same start time) is still running. Caller holds StateLock.</summary>
+    private static bool IsProcessInstanceAlive(WindowTarget t)
+    {
+        int pid = (int)t.Pid;
+        DateTime stored;
+        HandleStartTimes.TryGetValue(pid, out stored);
+        if (stored != DateTime.MinValue)
+        {
+            DateTime live = GetProcessStartTime(pid);
+            return live != DateTime.MinValue && live == stored;
+        }
+        try
+        {
+            using (Process p = Process.GetProcessById(pid))
+                return !p.HasExited;
+        }
+        catch { return false; }
     }
 
     /// <summary>Drops handles for exited child processes the tree walk no longer sees.</summary>
@@ -3601,6 +3782,7 @@ public static class ProcessSuspenderApp
     private static void TickWindowMode()
     {
         pendingMinSuspendAt = DateTime.MinValue;
+        DateTime tickNow = DateTime.UtcNow;
         bool holding = ComputeHolding();
         uint fgPid = ResolveForegroundPid();
         if (fgPid == 0) holding = true; // transient no-foreground reading
@@ -3622,6 +3804,23 @@ public static class ProcessSuspenderApp
                 // targets recover instead of going permanently inert.
                 if (!Handles.ContainsKey(pid)) OpenHandleLocked(pid);
                 bool focused = (int)fgPid == pid && !kbdSwitching; // gesture: focus is about to move; never resume mid-gesture
+                // Arm on first foreground: until the target has actually been in
+                // front of the user it is still starting up in the background (a
+                // game loading its splash window), so it must never be suspended.
+                if (focused && !t.Armed)
+                {
+                    t.Armed = true;
+                    Log("[INFO] Armed lock on " + DescribeProcess(pid) + " (pid " + pid
+                        + ") - first foreground since locked.");
+                }
+                // Compare the bound window's shape every tick so a display-mode
+                // switch (windowed -> borderless/fullscreen) holds suspension while
+                // it is in progress, even if focus briefly leaves the game.
+                TrackWindowShape(t, tickNow);
+                bool targetHold = IsWindowTargetHeld(t, holding, tickNow);
+                // Never suspend on a vanished HWND: RefreshWindowTargets rebinds or
+                // marks it dead on its next pass (up to 1s away).
+                if (!IsWindow(t.Hwnd)) targetHold = true;
                 // Minimizing is an explicit, stable signal (unlike a focus change
                 // that may flicker during switch animations), so a minimized
                 // target skips the settle delay in ApplyLocked and suspends
@@ -3663,8 +3862,8 @@ public static class ProcessSuspenderApp
                 // Keep a running window alive until the delay expires, but never
                 // resume one that was already frozen from an earlier defocus.
                 else if (minimizePending) focused = !wasSuspended;
-                ApplyLocked(pid, focused, fgPid, holding, minimized && !ignoreMinimize);
-                if (!focused && !holding && !minimizePending)
+                ApplyLocked(pid, focused, fgPid, targetHold, minimized && !ignoreMinimize);
+                if (!focused && !targetHold && !minimizePending)
                 {
                     // Re-scan only on the suspend transition or every 2s, never on every tick.
                     // The snapshot itself runs outside StateLock (see below).
@@ -3848,6 +4047,61 @@ public static class ProcessSuspenderApp
     // True while name-mode descendants may still be frozen (guards the
     // per-tick drop snapshot; window targets track this per WindowTarget).
     private static bool nameChildrenLive;
+
+    /// <summary>
+    /// True while a window target must not be suspended for being unfocused:
+    /// a switch gesture/grace is active, the target has not been foreground since
+    /// it was locked (still starting up in the background), its bound window is
+    /// gone (waiting for the replacement), or that window just changed shape
+    /// (mid display-mode switch / rebind).
+    /// </summary>
+    private static bool IsWindowTargetHeld(WindowTarget t, bool holding, DateTime nowUtc)
+    {
+        if (holding || !t.Armed) return true;
+        if (t.HwndDeadSince != DateTime.MinValue) return true;
+        return InWindowTransitionGrace(t, nowUtc);
+    }
+
+    /// <summary>True while the bound window is still settling after a shape change
+    /// or rebind (display-mode switch in progress).</summary>
+    private static bool InWindowTransitionGrace(WindowTarget t, DateTime nowUtc)
+    {
+        if (t.LastWindowChangeAt == DateTime.MinValue) return false;
+        return (nowUtc - t.LastWindowChangeAt).TotalMilliseconds < WindowTransitionGraceMs;
+    }
+
+    /// <summary>
+    /// Records the bound window's shape: style, extended style, visibility,
+    /// bounds and whether it is minimized. Any change while the window is not
+    /// minimized means the app is rearranging or switching display mode
+    /// (windowed -> borderless/fullscreen, maximize), so suspension must wait
+    /// for the switch to settle. Minimize/restore is an explicit user gesture
+    /// with its own fast path and does not count. Caller holds StateLock.
+    /// </summary>
+    private static void TrackWindowShape(WindowTarget t, DateTime nowUtc)
+    {
+        if (t.HwndDeadSince != DateTime.MinValue || !IsWindow(t.Hwnd)) return;
+        long style = GetWindowLongSafe(t.Hwnd, GWL_STYLE);
+        long exStyle = GetWindowLongSafe(t.Hwnd, GWL_EXSTYLE);
+        RECT r;
+        bool hasRect = GetWindowRect(t.Hwnd, out r);
+        bool visible = IsWindowVisible(t.Hwnd);
+        bool iconic = IsIconic(t.Hwnd);
+        if (t.GeometryInit)
+        {
+            bool rectChanged = hasRect && (r.Left != t.LastRect.Left || r.Top != t.LastRect.Top
+                || r.Right != t.LastRect.Right || r.Bottom != t.LastRect.Bottom);
+            bool changed = style != t.LastStyle || exStyle != t.LastExStyle
+                || visible != t.LastVisible || rectChanged;
+            if (changed && !iconic && !t.LastIconic) t.LastWindowChangeAt = nowUtc;
+        }
+        t.GeometryInit = true;
+        t.LastStyle = style;
+        t.LastExStyle = exStyle;
+        if (hasRect) t.LastRect = r;
+        t.LastVisible = visible;
+        t.LastIconic = iconic;
+    }
 
     private static void ApplyLocked(int pid, bool focused, uint fgPid, bool hold, bool minimized)
     {

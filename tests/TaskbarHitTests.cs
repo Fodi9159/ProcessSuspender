@@ -30,6 +30,9 @@ namespace ProcessSuspenderTests
             Test("AutoDetect_FullscreenStyle_Rules", AutoDetectFullscreenStyleRules);
             Test("AutoDetect_CoversMonitor_Tolerance", AutoDetectCoversMonitor);
             Test("AutoDetect_WindowsSystemPath_Rejected", AutoDetectWindowsSystemPath);
+            Test("Startup_UnarmedTarget_Held", UnarmedTargetHeld);
+            Test("Startup_WindowTransition_Held", WindowTransitionHeld);
+            Test("Startup_DeadWindow_Held", DeadWindowTargetHeld);
             Console.WriteLine(failures == 0 ? "ALL TESTS PASSED" : failures + " TEST(S) FAILED");
             return failures == 0 ? 0 : 1;
         }
@@ -261,6 +264,53 @@ namespace ProcessSuspenderTests
             Assert((bool)Invoke("CoversMonitor", Rect(-1, -1, 1921, 1081), mon), "oversized fullscreen not covered");
             Assert(!(bool)Invoke("CoversMonitor", Rect(0, 0, 1920, 1030), mon), "window above taskbar wrongly covered");
             Assert(!(bool)Invoke("CoversMonitor", Rect(100, 100, 800, 600), mon), "small window wrongly covered");
+        }
+
+        // ---- startup / display-switch protection ----
+        // Bug: auto-lock suspended a game mid-launch because its window lost
+        // focus while switching from windowed to borderless/fullscreen. A target
+        // must not be suspended before it has been foreground once, while its
+        // window is gone (waiting for the replacement), or right after the
+        // window changed shape. No launch-age timer is involved.
+        static object NewTarget()
+        {
+            return Activator.CreateInstance(App.GetNestedType("WindowTarget", Any), true);
+        }
+
+        static void SetTargetField(object target, string field, object value)
+        {
+            target.GetType().GetField(field, Any).SetValue(target, value);
+        }
+
+        static void UnarmedTargetHeld()
+        {
+            object t = NewTarget();
+            DateTime now = DateTime.UtcNow;
+            Assert((bool)Invoke("IsWindowTargetHeld", t, false, now), "unarmed target not held");
+            SetTargetField(t, "Armed", true);
+            Assert(!(bool)Invoke("IsWindowTargetHeld", t, false, now), "armed settled target wrongly held");
+            Assert((bool)Invoke("IsWindowTargetHeld", t, true, now), "switch gesture hold ignored");
+        }
+
+        static void WindowTransitionHeld()
+        {
+            object t = NewTarget();
+            DateTime now = DateTime.UtcNow;
+            SetTargetField(t, "Armed", true);
+            SetTargetField(t, "LastWindowChangeAt", now);
+            Assert((bool)Invoke("IsWindowTargetHeld", t, false, now), "target mid window change not held");
+            Assert((bool)Invoke("IsWindowTargetHeld", t, false, now.AddMilliseconds(1000)), "target held less than grace");
+            SetTargetField(t, "LastWindowChangeAt", now.AddMilliseconds(-4000));
+            Assert(!(bool)Invoke("IsWindowTargetHeld", t, false, now), "target held long after window change");
+        }
+
+        static void DeadWindowTargetHeld()
+        {
+            object t = NewTarget();
+            DateTime now = DateTime.UtcNow;
+            SetTargetField(t, "Armed", true);
+            SetTargetField(t, "HwndDeadSince", now);
+            Assert((bool)Invoke("IsWindowTargetHeld", t, false, now), "target waiting for replacement window not held");
         }
     }
 }
