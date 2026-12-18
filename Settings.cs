@@ -10,6 +10,11 @@ public class Settings
     public int PollIntervalMs { get; set; }
     public bool SuspendWhenMinimized { get; set; }
     /// <summary>
+    /// Automatically detect running games and lock them, so minimizing or
+    /// alt-tabbing out of them suspends them without locking first.
+    /// </summary>
+    public bool AutoDetectGames { get; set; }
+    /// <summary>
     /// How to quiet the target on defocus: "Suspend" (NtSuspendProcess, ~0% CPU)
     /// or "Eco" (low-power: IDLE priority + EcoQoS + CPU cap, game keeps running).
     /// </summary>
@@ -80,6 +85,7 @@ public class Settings
         ProcessName = "";
         PollIntervalMs = 250;
         SuspendWhenMinimized = true;
+        AutoDetectGames = true;
         FreezeMode = "Suspend";
         EcoCpuCapPercent = 2;
         ResumeOnExit = true;
@@ -154,7 +160,7 @@ public static class SettingsStore
                     if (string.IsNullOrWhiteSpace(s.LockHotkey)) s.LockHotkey = "Ctrl+Alt+F9";
                     if (!raw.Contains("\"FreezeHotkey\"") || string.IsNullOrWhiteSpace(s.FreezeHotkey))
                         s.FreezeHotkey = string.IsNullOrWhiteSpace(s.ToggleHotkey) ? "Ctrl+Alt+F10" : s.ToggleHotkey;
-                    if (s.NeverSuspend == null) s.NeverSuspend = new List<string>();
+                    if (s.NeverSuspend == null) s.NeverSuspend = new List<string>(Settings.DefaultNeverSuspend);
                     else Settings.EnsureDefaults(s.NeverSuspend);
                     if (s.LockedProcesses == null) s.LockedProcesses = new List<string>();
                     if (string.IsNullOrEmpty(s.ProcessName)) s.ProcessName = "";
@@ -210,7 +216,9 @@ public static class SettingsStore
             {
                 if (enable)
                 {
-                    string exe = Process.GetCurrentProcess().MainModule.FileName;
+                    string exe;
+                    using (Process cur = Process.GetCurrentProcess())
+                        exe = cur.MainModule.FileName;
                     key.SetValue("ProcessSuspender", "\"" + exe + "\"");
                 }
                 else

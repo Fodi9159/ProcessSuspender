@@ -169,6 +169,15 @@ internal static class Toast
             }
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _timer != null)
+            {
+                try { _timer.Stop(); _timer.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+
         protected override void SetVisibleCore(bool value)
         {
             base.SetVisibleCore(value);

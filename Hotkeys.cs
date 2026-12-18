@@ -70,6 +70,8 @@ public class Hotkeys : IDisposable
             registered = false;
         }
         if (_suspended) return;
+        // Empty means "no hotkey": allowed, not a malformed combo.
+        if (string.IsNullOrWhiteSpace(combo)) return;
         uint mods, vk;
         if (!TryParseCombo(combo, out mods, out vk))
         {

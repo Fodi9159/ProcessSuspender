@@ -4,10 +4,17 @@ using System.Windows.Forms;
 
 public class TrayApp : ApplicationContext
 {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern System.IntPtr GetForegroundWindow();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool DestroyIcon(System.IntPtr hIcon);
+
     private NotifyIcon _icon;
     private ToolStripMenuItem _miStatus;
     private ToolStripMenuItem _miFreeze;
     private ToolStripMenuItem _miLocked;
+    private ToolStripMenuItem _miAutoGames;
     private ToolStripMenuItem _miPoll125;
     private ToolStripMenuItem _miPoll250;
     private ToolStripMenuItem _miPoll500;
@@ -22,6 +29,8 @@ public class TrayApp : ApplicationContext
     private Hotkeys _hotkeys;
     private InputHook _inputHook;
     private Timer _hookSyncTimer;
+    private Timer _hotkeyTimer;
+    private bool _hotkeyCapturing;
 
     public TrayApp(bool showSettings)
     {
@@ -49,9 +58,13 @@ public class TrayApp : ApplicationContext
         {
             try { UpdateHookState(); }
             catch { }
+            try { ProcessSuspenderApp.SyncEventWatcher(); }
+            catch { }
         };
         _hookSyncTimer.Start();
         try { UpdateHookState(); }
+        catch { }
+        try { ProcessSuspenderApp.SyncEventWatcher(); }
         catch { }
         Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
         try { Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; } catch { }
@@ -118,6 +131,10 @@ public class TrayApp : ApplicationContext
         var lockedItem = new ToolStripMenuItem("Locked windows");
         menu.Items.Add(lockedItem);
         _miLocked = lockedItem;
+
+        _miAutoGames = new ToolStripMenuItem("Auto-lock running games");
+        _miAutoGames.Click += delegate { ToggleAutoGames(); };
+        menu.Items.Add(_miAutoGames);
 
         var poll = new ToolStripMenuItem("Poll interval");
         _miPoll125 = MakePollItem(poll, 125);
@@ -198,6 +215,7 @@ public class TrayApp : ApplicationContext
                         + "  |  " + ProcessSuspenderApp.TargetStateDescription
                         + "  |  " + ProcessSuspenderApp.FreezeModeLabel;
         _miFreeze.Checked = ProcessSuspenderApp.Enabled;
+        if (_miAutoGames != null) _miAutoGames.Checked = ProcessSuspenderApp.Config.AutoDetectGames;
         RefreshLockedMenu();
         int cur = ProcessSuspenderApp.Config.PollIntervalMsClamped;
         _miPoll125.Checked = cur == 125;
@@ -219,13 +237,14 @@ public class TrayApp : ApplicationContext
     {
         try
         {
-            foreach (ToolStripItem old in _miLocked.DropDownItems)
+            while (_miLocked.DropDownItems.Count > 0)
             {
+                ToolStripItem old = _miLocked.DropDownItems[0];
+                _miLocked.DropDownItems.RemoveAt(0);
                 try { old.Dispose(); } catch { }
             }
         }
         catch { }
-        _miLocked.DropDownItems.Clear();
         var entries = ProcessSuspenderApp.GetLockedWindows();
         if (entries.Count == 0)
         {
@@ -250,7 +269,11 @@ public class TrayApp : ApplicationContext
 
     private static bool IsSelfPid(uint pid)
     {
-        try { return (uint)System.Diagnostics.Process.GetCurrentProcess().Id == pid; }
+        try
+        {
+            using (System.Diagnostics.Process p = System.Diagnostics.Process.GetCurrentProcess())
+                return (uint)p.Id == pid;
+        }
         catch { return false; }
     }
 
@@ -264,6 +287,13 @@ public class TrayApp : ApplicationContext
     {
         try
         {
+            // SystemEvents can raise this off the UI thread; marshal before
+            // touching WinForms controls or the settings form.
+            if (_menu != null && _menu.InvokeRequired)
+            {
+                try { _menu.BeginInvoke((System.Action)delegate { OnUserPreferenceChanged(sender, e); }); } catch { }
+                return;
+            }
             // Windows theme change: re-apply only when following the system.
             string theme = "System";
             try { theme = AppTheme.NormalizeTheme(ProcessSuspenderApp.Config.Theme); } catch { }
@@ -304,16 +334,21 @@ public class TrayApp : ApplicationContext
         RefreshChecks();
     }
 
+    private void ToggleAutoGames()
+    {
+        ProcessSuspenderApp.Config.AutoDetectGames = !ProcessSuspenderApp.Config.AutoDetectGames;
+        SettingsStore.Save(ProcessSuspenderApp.Config);
+        ProcessSuspenderApp.ApplySettings();
+    }
+
     private void SetTheme(string theme)
     {
         try
         {
             ProcessSuspenderApp.Config.Theme = AppTheme.NormalizeTheme(theme);
             SettingsStore.Save(ProcessSuspenderApp.Config);
+            // SettingsApplied re-themes the menu/form and refreshes checks.
             ProcessSuspenderApp.ApplySettings();
-            ApplyMenuTheme();
-            try { if (_form != null && !_form.IsDisposed) _form.ApplyTheme(); } catch { }
-            RefreshChecks();
         }
         catch { }
     }
@@ -325,7 +360,22 @@ public class TrayApp : ApplicationContext
             _form = new SettingsForm();
             _form.HotkeyCaptureChanged += delegate(bool capturing)
             {
-                if (_hotkeys != null) _hotkeys.Suspended = capturing;
+                _hotkeyCapturing = capturing;
+                UpdateHotkeySuspension();
+            };
+            if (_hotkeyTimer == null)
+            {
+                _hotkeyTimer = new Timer();
+                _hotkeyTimer.Interval = 200;
+                _hotkeyTimer.Tick += delegate { UpdateHotkeySuspension(); };
+            }
+            _hotkeyTimer.Start();
+            _form.FormClosed += delegate
+            {
+                _hotkeyTimer.Stop();
+                _hotkeyCapturing = false;
+                if (_hotkeys != null) _hotkeys.Suspended = false;
+                _form = null;
             };
             _form.Show();
         }
@@ -336,6 +386,16 @@ public class TrayApp : ApplicationContext
         }
         try { _form.ApplyTheme(); } catch { }
         if (logTab) _form.ShowLogTab();
+    }
+
+    private void UpdateHotkeySuspension()
+    {
+        if (_hotkeys == null) return;
+        // WinForms can give a hotkey box focus while the settings form is not
+        // the foreground window. Unregistering then leaves the hotkeys dead
+        // until the form is closed, so gate on the real foreground window.
+        bool foreground = _form != null && !_form.IsDisposed && GetForegroundWindow() == _form.Handle;
+        _hotkeys.Suspended = _hotkeyCapturing && foreground;
     }
 
     private void Quit()
@@ -349,8 +409,10 @@ public class TrayApp : ApplicationContext
         try { Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch; } catch { }
         try { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
         try { if (_hookSyncTimer != null) { _hookSyncTimer.Stop(); _hookSyncTimer.Dispose(); _hookSyncTimer = null; } } catch { }
-        _icon.Visible = false;
-        if (_icon != null) _icon.Dispose();
+        try { if (_form != null) { if (!_form.IsDisposed) _form.Dispose(); _form = null; } } catch { }
+        _hotkeyCapturing = false;
+        if (_icon != null) { _icon.Visible = false; _icon.Dispose(); _icon = null; }
+        if (_hotkeyTimer != null) { _hotkeyTimer.Stop(); _hotkeyTimer.Dispose(); _hotkeyTimer = null; }
         if (_hotkeys != null) _hotkeys.Dispose();
         if (_inputHook != null) _inputHook.Dispose();
         base.ExitThreadCore();
@@ -381,7 +443,18 @@ public class TrayApp : ApplicationContext
                         g.FillRectangle(b, 9, 4, 2, 8);
                     }
                 }
-                return Icon.FromHandle(bmp.GetHicon());
+                // Clone to an independent managed Icon before destroying the
+                // temporary HICON so the GDI handle isn't leaked.
+                System.IntPtr hicon = bmp.GetHicon();
+                try
+                {
+                    using (Icon tmp = Icon.FromHandle(hicon))
+                        return (Icon)tmp.Clone();
+                }
+                finally
+                {
+                    DestroyIcon(hicon);
+                }
             }
         }
     }

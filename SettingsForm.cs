@@ -19,6 +19,7 @@ public class SettingsForm : Form
     private RadioButton _rbEco;
     private NumericUpDown _numEcoCap;
     private FluentToggle _chkAuto;
+    private FluentToggle _chkAutoGames;
     private FluentToggle _chkLog;
     private ComboBox _cmbTheme;
     private Label _lblPath;
@@ -28,10 +29,13 @@ public class SettingsForm : Form
     private Button _btnOpenLog;
     private Timer _logTimer;
     private int _lastLogCount = -1;
+    private int _lastLogVersion = -1;
     private TextBox _txtNeverSuspend;
     private ListBox _lstNeverSuspend;
     private ListBox _lstLocked;
     private Button _btnUnlock;
+    private bool _themeKnown;
+    private bool _dark;
 
     private static readonly string[] NavTitles = new string[]
     {
@@ -55,11 +59,16 @@ public class SettingsForm : Form
         ApplyTheme();
         try { SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; } catch { }
         Shown += delegate { LoadSettings(); ApplyTheme(); };
-        FormClosing += delegate
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
         {
-            try { if (_logTimer != null) _logTimer.Dispose(); } catch { }
+            try { if (_logTimer != null) { _logTimer.Stop(); _logTimer.Dispose(); _logTimer = null; } } catch { }
             try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
-        };
+        }
+        base.Dispose(disposing);
     }
 
     /// <summary>Raised with true while any hotkey field is capturing (global hotkeys are suspended then).</summary>
@@ -74,6 +83,19 @@ public class SettingsForm : Form
                 bool any = _txtLockHotkey.Capturing || _txtFreezeHotkey.Capturing;
                 if (HotkeyCaptureChanged != null) HotkeyCaptureChanged(any);
             };
+        // WinForms keeps focus in an inactive form, so LostFocus never fires
+        // when the user switches away with a hotkey field focused.
+        Deactivate += delegate
+        {
+            foreach (HotkeyBox b in boxes) b.EndCapture();
+        };
+        // WinForms keeps focus in the hotkey box across deactivation, so
+        // GotFocus does not fire on return: restore capture for the focused box.
+        Activated += delegate
+        {
+            foreach (HotkeyBox b in boxes)
+                if (b.Focused) b.ResumeCapture();
+        };
         FormClosing += delegate
         {
             foreach (HotkeyBox b in boxes) b.EndCapture();
@@ -101,8 +123,7 @@ public class SettingsForm : Form
     private void UpdateNavSelection()
     {
         if (_navButtons == null) return;
-        bool dark = false;
-        try { dark = AppTheme.IsDark(ProcessSuspenderApp.Config); } catch { }
+        bool dark = CurrentDark();
         for (int i = 0; i < _navButtons.Length; i++)
         {
             try
@@ -279,7 +300,7 @@ public class SettingsForm : Form
     {
         // ---- Card: Freezing ----
         FluentCard grpBehavior = CreateCard("Freezing",
-            "How the target is quieted when it loses focus.", 168);
+            "How the target is quieted when it loses focus.", 204);
         Label lblPoll = new Label();
         lblPoll.Text = "Poll interval (ms)";
         lblPoll.Bounds = new Rectangle(16, 58, 150, 20);
@@ -310,7 +331,10 @@ public class SettingsForm : Form
         lblCapHint.Text = "0.1\u2013100, default 2 (<5% can wedge games)";
         lblCapHint.Bounds = new Rectangle(278, 134, 360, 20);
         lblCapHint.AutoSize = true;
-        grpBehavior.Controls.AddRange(new Control[] { lblPoll, _numPoll, lblMode, _rbSuspend, _rbEco, lblCap, _numEcoCap, lblCapHint });
+        _chkAutoGames = new FluentToggle();
+        _chkAutoGames.Text = "Auto-lock running games (suspend when minimized)";
+        _chkAutoGames.Bounds = new Rectangle(16, 164, 420, 24);
+        grpBehavior.Controls.AddRange(new Control[] { lblPoll, _numPoll, lblMode, _rbSuspend, _rbEco, lblCap, _numEcoCap, lblCapHint, _chkAutoGames });
 
         // ---- Card: System ----
         FluentCard grpSystem = CreateCard("System",
@@ -510,6 +534,7 @@ public class SettingsForm : Form
     {
         _numPoll.Value = ProcessSuspenderApp.Config.PollIntervalMsClamped;
         _chkAuto.Checked = ProcessSuspenderApp.Config.AutoStartWithWindows;
+        _chkAutoGames.Checked = ProcessSuspenderApp.Config.AutoDetectGames;
         _chkLog.Checked = ProcessSuspenderApp.Config.LogToFile;
         bool eco = ProcessSuspenderApp.IsEcoMode();
         _rbSuspend.Checked = !eco;
@@ -533,11 +558,25 @@ public class SettingsForm : Form
     {
         try
         {
-            bool dark = AppTheme.IsDark(ProcessSuspenderApp.Config);
-            AppTheme.ApplyForm(this, dark);
-            UpdateNavSelection();
+            ApplyEffectiveTheme(AppTheme.IsDark(ProcessSuspenderApp.Config));
         }
         catch { }
+    }
+
+    private void ApplyEffectiveTheme(bool dark)
+    {
+        _themeKnown = true;
+        _dark = dark;
+        AppTheme.ApplyForm(this, dark);
+        UpdateNavSelection();
+    }
+
+    private bool CurrentDark()
+    {
+        if (_themeKnown) return _dark;
+        bool dark = false;
+        try { dark = AppTheme.IsDark(ProcessSuspenderApp.Config); } catch { }
+        return dark;
     }
 
     private void SetThemeCombo(string theme)
@@ -570,9 +609,7 @@ public class SettingsForm : Form
         try
         {
             string t = GetThemeCombo();
-            bool dark = AppTheme.IsDark(t);
-            AppTheme.ApplyForm(this, dark);
-            UpdateNavSelection();
+            ApplyEffectiveTheme(AppTheme.IsDark(t));
         }
         catch { }
     }
@@ -582,6 +619,13 @@ public class SettingsForm : Form
         try
         {
             if (IsDisposed || !Visible) return;
+            // Marshal before reading the theme combo or any control: SystemEvents
+            // can raise this on a system thread.
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((Action)delegate { OnUserPreferenceChanged(sender, e); }); } catch { }
+                return;
+            }
             // Only auto-follow when the saved mode is System; a preview selection
             // of System also follows so the dropdown feels live.
             string saved = "System";
@@ -591,14 +635,7 @@ public class SettingsForm : Form
             bool dark = AppTheme.IsWindowsDark();
             if (shown == "Light") dark = false;
             else if (shown == "Dark") dark = true;
-            if (InvokeRequired)
-            {
-                bool d = dark;
-                try { BeginInvoke((Action)delegate { try { AppTheme.ApplyForm(this, d); UpdateNavSelection(); } catch { } }); } catch { }
-                return;
-            }
-            AppTheme.ApplyForm(this, dark);
-            UpdateNavSelection();
+            ApplyEffectiveTheme(dark);
         }
         catch { }
     }
@@ -661,6 +698,7 @@ public class SettingsForm : Form
 
         ProcessSuspenderApp.Config.PollIntervalMs = (int)_numPoll.Value;
         ProcessSuspenderApp.Config.AutoStartWithWindows = _chkAuto.Checked;
+        ProcessSuspenderApp.Config.AutoDetectGames = _chkAutoGames.Checked;
         ProcessSuspenderApp.Config.LogToFile = _chkLog.Checked;
         ProcessSuspenderApp.Config.Theme = GetThemeCombo();
         ProcessSuspenderApp.Config.FreezeMode = (_rbEco != null && _rbEco.Checked) ? "Eco" : "Suspend";
@@ -680,9 +718,13 @@ public class SettingsForm : Form
         if (IsDisposed || !Visible) return;
         if (_txtLog == null) return;
         if (_selectedPage != 1) return;
-        string[] lines = ProcessSuspenderApp.GetLogLines();
-        if (lines.Length == _lastLogCount) return;
-        if (_lastLogCount < 0 || lines.Length < _lastLogCount || _txtLog.TextLength == 0)
+        int version;
+        string[] lines = ProcessSuspenderApp.GetLogLines(out version);
+        if (version == _lastLogVersion) return;
+        int added = version - _lastLogVersion;
+        bool rolled = _lastLogCount >= 0 && lines.Length - _lastLogCount != added;
+        _lastLogVersion = version;
+        if (_lastLogCount < 0 || rolled || _txtLog.TextLength == 0)
         {
             // Full rebuild: first view, buffer rollover, or cleared text.
             _txtLog.Text = string.Join("\r\n", lines);
@@ -777,7 +819,7 @@ public static class WindowPicker
     {
         var items = new List<WindowItem>();
         int selfId = -1;
-        try { selfId = Process.GetCurrentProcess().Id; } catch { }
+        try { using (Process cur = Process.GetCurrentProcess()) selfId = cur.Id; } catch { }
         EnumWindows(delegate(IntPtr h, IntPtr lp)
         {
             if (!IsWindowVisible(h)) return true;
@@ -875,6 +917,47 @@ public class HotkeyBox : TextBox
     public void EndCapture()
     {
         SetCapturing(false);
+        if (Combo.Length == 0) SetPlaceholder();
+    }
+
+    /// <summary>Re-enters capture mode when the form is reactivated with this field still focused.</summary>
+    public void ResumeCapture()
+    {
+        if (_capturing) return;
+        _previous = Combo.Length > 0 ? Combo : null;
+        if (Text == Placeholder) Text = "";
+        SetCapturing(true);
+    }
+
+    private bool _themeKnown;
+    private bool _dark;
+
+    /// <summary>Applies the theme currently previewed/applied by the settings form.</summary>
+    public void ApplyThemeColors(bool dark)
+    {
+        _themeKnown = true;
+        _dark = dark;
+        BackColor = AppTheme.InputBack(dark);
+        ForeColor = string.IsNullOrEmpty(Combo) ? AppTheme.SecondaryFore(dark) : AppTheme.Fore(dark);
+        try { BorderStyle = BorderStyle.FixedSingle; } catch { }
+    }
+
+    private Color CapturedTextColor()
+    {
+        return AppTheme.Fore(CurrentDark());
+    }
+
+    private Color PlaceholderColor()
+    {
+        return AppTheme.SecondaryFore(CurrentDark());
+    }
+
+    private bool CurrentDark()
+    {
+        if (_themeKnown) return _dark;
+        bool dark = false;
+        try { dark = AppTheme.IsDark(ProcessSuspenderApp.Config); } catch { }
+        return dark;
     }
 
     public HotkeyBox()
@@ -894,7 +977,7 @@ public class HotkeyBox : TextBox
             else
             {
                 Text = value;
-                ForeColor = SystemColors.WindowText;
+                ForeColor = CapturedTextColor();
             }
         }
     }
@@ -902,7 +985,7 @@ public class HotkeyBox : TextBox
     private void SetPlaceholder()
     {
         Text = Placeholder;
-        ForeColor = Color.Gray;
+        ForeColor = PlaceholderColor();
     }
 
     protected override void OnGotFocus(EventArgs e)
@@ -945,7 +1028,7 @@ public class HotkeyBox : TextBox
         }
         if (kc == Keys.Escape)
         {
-            if (_previous != null) { Text = _previous; ForeColor = SystemColors.WindowText; }
+            if (_previous != null) { Text = _previous; ForeColor = CapturedTextColor(); }
             else SetPlaceholder();
             _winDown = false;
             Suppress(e);
@@ -961,7 +1044,7 @@ public class HotkeyBox : TextBox
         if (combo != null && combo != Text)
         {
             Text = combo;
-            ForeColor = SystemColors.WindowText;
+            ForeColor = CapturedTextColor();
         }
         _winDown = false;
         Suppress(e);

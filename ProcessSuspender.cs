@@ -119,6 +119,20 @@ public static class ProcessSuspenderApp
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO info);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
+    private static extern IntPtr GetWindowLongPtr64(IntPtr hwnd, int index);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+    private static extern IntPtr GetWindowLong32(IntPtr hwnd, int index);
+    [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hwnd, StringBuilder sb, int max);
@@ -136,6 +150,19 @@ public static class ProcessSuspenderApp
     private static extern bool IsChild(IntPtr parent, IntPtr child);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetClassLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    private const uint WM_GETICON = 0x007F;
+    private const uint WM_SETICON = 0x0080;
+    private const int GCLP_HICON = -14;
+    private const int GCLP_HICONSM = -34;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder exeName, ref int size);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint ExtractIconEx(string file, int index, out IntPtr large, out IntPtr small, uint count);
 
     public static void SetDpiAware()
     {
@@ -147,6 +174,20 @@ public static class ProcessSuspenderApp
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    private const int GWL_STYLE = -16;
+    private const uint GW_OWNER = 4;
+    private const int WS_CAPTION = 0x00C00000;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
 
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
@@ -171,6 +212,13 @@ public static class ProcessSuspenderApp
     private static readonly Dictionary<int, DateTime> lastRestoreAt = new Dictionary<int, DateTime>();
     private const int ThrottleDelayMs = 750;
     private const int RestoreRecoveryMs = 2500;
+    // A minimized target waits this long before NtSuspendProcess so the shell
+    // can finish the minimize transition and read/cache the taskbar icon while
+    // the window still answers messages. Suspending mid-transition leaves the
+    // taskbar button icon blank/hung (Windows 11), recovered only on resume.
+    private const int MinimizeSuspendDelayMs = 300;
+    private static readonly Dictionary<IntPtr, DateTime> minSeenAt = new Dictionary<IntPtr, DateTime>(); // StateLock
+    private static DateTime pendingMinSuspendAt = DateTime.MinValue; // worker thread
     // Handle tier tracking: a PROCESS_MINIMAL fallback handle cannot set
     // priority, EcoQoS or job caps, so Eco on it would be a silent no-op.
     private static readonly HashSet<int> MinimalHandles = new HashSet<int>();
@@ -188,7 +236,6 @@ public static class ProcessSuspenderApp
     private static DateTime lastChildScan = DateTime.MinValue;
     private static DateTime lastHookCache = DateTime.MinValue;
     private static DateTime lastAudioRemute = DateTime.MinValue;
-    private static volatile bool pendingForegroundSuspend;
     // Async resume: the low-level hooks must never block on NtResume/Eco/COM.
     // Hooks only set this flag + timestamp and queue background work; the
     // ThreadPool worker (and the poll worker as fallback) does the real resume.
@@ -222,8 +269,18 @@ public static class ProcessSuspenderApp
         public IntPtr Hwnd;
         public uint Pid;
         public bool ChildrenLive;
+        // True when added by auto game detection (not persisted, removed when
+        // the app is disabled or auto-detection is turned off).
+        public bool Auto;
     }
     private static readonly List<WindowTarget> WindowTargets = new List<WindowTarget>();
+    // Auto-detected game lock scanning.
+    private static DateTime lastAutoGameScan = DateTime.MinValue;
+    // Process instances the user unlocked manually: pid -> process start time.
+    // Auto-detection won't re-lock that same instance until the process exits.
+    private static readonly Dictionary<int, DateTime> AutoGameSuppressed = new Dictionary<int, DateTime>();
+    private static readonly Dictionary<int, DateTime> GraphicsProbeStart = new Dictionary<int, DateTime>();
+    private static readonly HashSet<int> GraphicsProbeResult = new HashSet<int>();
     // Pids currently belonging to the process-name target (refreshed periodically).
     private static readonly HashSet<int> NamePids = new HashSet<int>();
 
@@ -291,6 +348,7 @@ public static class ProcessSuspenderApp
 
     private static readonly List<string> LogBuffer = new List<string>();
     private static readonly object LogLock = new object();
+    private static int logVersion;
     private static readonly List<string> PendingFileLines = new List<string>();
     private static string logFilePath = "";
     private static bool logToFile = true;
@@ -414,6 +472,7 @@ public static class ProcessSuspenderApp
         public string Label;
         public bool Suspended;
         public bool Eco;
+        public bool Auto;
     }
 
     public static List<LockedEntry> GetLockedWindows()
@@ -439,9 +498,10 @@ public static class ProcessSuspenderApp
             {
                 Index = i,
                 Label = DescribeProcess((int)t.Pid) + extra + " (pid " + t.Pid + ")"
-                    + (isEco ? " [Eco]" : ""),
+                    + (isEco ? " [Eco]" : "") + (t.Auto ? " [auto]" : ""),
                 Suspended = frozen,
-                Eco = isEco
+                Eco = isEco,
+                Auto = t.Auto
             });
         }
         return result;
@@ -515,9 +575,6 @@ public static class ProcessSuspenderApp
     public static void Initialize()
     {
         Config = SettingsStore.Load();
-        if (Config.NeverSuspend == null) Config.NeverSuspend = new List<string>();
-        Settings.EnsureDefaults(Config.NeverSuspend);
-        if (Config.LockedProcesses == null) Config.LockedProcesses = new List<string>();
         logToFile = Config.LogToFile;
         pollMs = Config.PollIntervalMsClamped;
         logFilePath = Path.Combine(SettingsStore.ConfigDir, "focuslock.log");
@@ -536,11 +593,14 @@ public static class ProcessSuspenderApp
         // (tray mode probe + taskbar/system rects) don't hit empty fallbacks.
         try { RefreshHookTaskbarRects(); } catch { }
         try { RefreshTaskbarButtons(); } catch { }
+        // Restore saved locks before the worker starts: otherwise the first
+        // auto-detect scan could add an auto target first and make
+        // RestoreLockedProcesses skip restoring the saved manual ones.
+        RestoreLockedProcesses();
         worker = new Thread(WorkerLoop);
         worker.IsBackground = true;
         worker.Name = "ProcessSuspenderWorker";
         worker.Start();
-        RestoreLockedProcesses();
         try { NotifyTargetsChanged(); } catch { }
         Log("[INFO] ProcessSuspender started. Target: " + CurrentTargetDescription + ", poll: " + pollMs + "ms, mode: " + FreezeModeLabel);
     }
@@ -574,8 +634,13 @@ public static class ProcessSuspenderApp
         Log("[INFO] Settings applied: poll=" + pollMs + "ms, mode=" + FreezeModeLabel
             + ", ecoCap=" + Config.EcoCpuCapPercentClamped + "%"
             + ", suspendWhenMinimized=" + Config.SuspendWhenMinimized
+            + ", autoDetectGames=" + Config.AutoDetectGames
             + ", resumeOnExit=" + Config.ResumeOnExit + ", logToFile=" + logToFile
             + ", theme=" + Config.Theme);
+        if (!Config.AutoDetectGames)
+            RemoveAutoLockedTargets(" - auto-detect disabled");
+        else
+            lastAutoGameScan = DateTime.MinValue; // scan immediately after enabling
         if (!string.IsNullOrEmpty(Config.ProcessName))
         {
             string cur;
@@ -632,10 +697,27 @@ public static class ProcessSuspenderApp
         }
     }
 
+    private static int ReadSelfPid()
+    {
+        try { using (Process p = Process.GetCurrentProcess()) return p.Id; }
+        catch { return 0; }
+    }
+
+    private static string ReadSelfProcessName()
+    {
+        try { using (Process p = Process.GetCurrentProcess()) return p.ProcessName; }
+        catch { return ""; }
+    }
+
+    // Cached once: GetCurrentProcess allocates a process handle on every call
+    // (and IsSelfPid runs from hooks and the worker tick).
+    private static readonly int SelfPid = ReadSelfPid();
+    private static readonly string SelfProcessName = ReadSelfProcessName();
+
     private static bool IsSelfPid(uint pid)
     {
-        try { return (uint)Process.GetCurrentProcess().Id == pid; }
-        catch { return false; }
+        int self = SelfPid;
+        return self != 0 && (uint)self == pid;
     }
 
     private static string GetProcessName(int pid)
@@ -682,6 +764,8 @@ public static class ProcessSuspenderApp
             {
                 foreach (WindowTarget t in WindowTargets)
                 {
+                    // Auto-locked games are re-detected on each run; don't persist them.
+                    if (t.Auto) continue;
                     string n = GetProcessName((int)t.Pid);
                     if (n.Length == 0) continue;
                     bool dup = false;
@@ -718,7 +802,7 @@ public static class ProcessSuspenderApp
             {
                 if (string.IsNullOrWhiteSpace(name)) continue;
                 if (IsNeverSuspendName(name)) continue;
-                if (name.Equals(Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.Equals(SelfProcessName, StringComparison.OrdinalIgnoreCase)) continue;
                 Process[] list = Process.GetProcessesByName(name);
                 foreach (Process p in list)
                 {
@@ -735,9 +819,11 @@ public static class ProcessSuspenderApp
             }
             catch { }
         }
-        if (WindowTargets.Count > 0)
-            Log("[INFO] Restored " + WindowTargets.Count + " locked window(s) from settings.");
-        if (WindowTargets.Count > 0) NotifyTargetsChanged();
+        int restored;
+        lock (StateLock) restored = WindowTargets.Count;
+        if (restored > 0)
+            Log("[INFO] Restored " + restored + " locked window(s) from settings.");
+        if (restored > 0) NotifyTargetsChanged();
     }
 
     public static void SetTargetByName(string name)
@@ -752,7 +838,7 @@ public static class ProcessSuspenderApp
         }
         try
         {
-            if (name.Equals(Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase))
+            if (name.Equals(SelfProcessName, StringComparison.OrdinalIgnoreCase))
             {
                 Log("[WARN] Cannot target ProcessSuspender itself - pick another window.");
                 return;
@@ -765,38 +851,146 @@ public static class ProcessSuspenderApp
             WarnedPids.Clear();
             targetName = name;
             NamePids.Clear();
+            minSeenAt.Clear();
             WindowTargets.Clear();
             Log("[INFO] Target set to process \"" + name + "\"");
         }
         NotifyTargetsChanged();
     }
 
+    private static readonly object ExeIconLock = new object();
+    private static readonly Dictionary<string, IntPtr> ExeBigIcons = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, IntPtr> ExeSmallIcons = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+
+    private static string GetExePathForIcon(IntPtr procHandle, uint pid)
+    {
+        IntPtr h = procHandle;
+        bool owned = false;
+        try
+        {
+            if (h == IntPtr.Zero && pid != 0)
+            {
+                h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                owned = h != IntPtr.Zero;
+            }
+            if (h == IntPtr.Zero) return null;
+            var sb = new StringBuilder(1024);
+            int size = sb.Capacity;
+            return QueryFullProcessImageName(h, 0, sb, ref size) ? sb.ToString() : null;
+        }
+        catch { return null; }
+        finally
+        {
+            if (owned && h != IntPtr.Zero) CloseHandle(h);
+        }
+    }
+
+    private static void GetExeIcons(string exePath, out IntPtr big, out IntPtr small)
+    {
+        big = IntPtr.Zero;
+        small = IntPtr.Zero;
+        if (string.IsNullOrEmpty(exePath)) return;
+        lock (ExeIconLock)
+        {
+            if (ExeBigIcons.TryGetValue(exePath, out big) && ExeSmallIcons.TryGetValue(exePath, out small))
+                return;
+            IntPtr b, s;
+            uint found = ExtractIconEx(exePath, 0, out b, out s, 1);
+            if (found == 0) { b = IntPtr.Zero; s = IntPtr.Zero; }
+            if (b == IntPtr.Zero) b = s;
+            if (s == IntPtr.Zero) s = b;
+            ExeBigIcons[exePath] = b;
+            ExeSmallIcons[exePath] = s;
+            big = b;
+            small = s;
+        }
+    }
+
+    /// <summary>
+    /// Windows 11 draws the taskbar button from the window's icons, and a
+    /// suspended window cannot answer the shell's WM_GETICON query. Re-assert
+    /// both ICON_BIG and ICON_SMALL on the window while it is still responsive,
+    /// filling gaps from the class icon and, failing that, the process exe icon
+    /// (many games only carry an exe icon). Called at lock time and again right
+    /// before freeze so the shell has a cached icon for the minimized button.
+    /// </summary>
+    private static void EnsureWindowIcon(IntPtr hwnd, uint pid, IntPtr procHandle)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        IntPtr big, small;
+        // A timeout means the target is hung or already suspended: leave it
+        // alone instead of stacking more timeouts on the worker.
+        if (SendMessageTimeout(hwnd, WM_GETICON, (IntPtr)1, IntPtr.Zero, SMTO_ABORTIFHUNG, 100, out big) == IntPtr.Zero) return;
+        if (SendMessageTimeout(hwnd, WM_GETICON, (IntPtr)0, IntPtr.Zero, SMTO_ABORTIFHUNG, 100, out small) == IntPtr.Zero) return;
+        IntPtr classBig = GetClassLongPtr(hwnd, GCLP_HICON);
+        IntPtr classSmall = GetClassLongPtr(hwnd, GCLP_HICONSM);
+        if (big == IntPtr.Zero) big = classBig != IntPtr.Zero ? classBig : (small != IntPtr.Zero ? small : classSmall);
+        if (small == IntPtr.Zero) small = classSmall != IntPtr.Zero ? classSmall : (big != IntPtr.Zero ? big : classBig);
+        if (big == IntPtr.Zero || small == IntPtr.Zero)
+        {
+            IntPtr exeBig, exeSmall;
+            GetExeIcons(GetExePathForIcon(procHandle, pid), out exeBig, out exeSmall);
+            if (big == IntPtr.Zero) big = exeBig;
+            if (small == IntPtr.Zero) small = exeSmall;
+        }
+        IntPtr result;
+        if (big != IntPtr.Zero)
+            SendMessageTimeout(hwnd, WM_SETICON, (IntPtr)1, big, SMTO_ABORTIFHUNG, 100, out result);
+        if (small != IntPtr.Zero)
+            SendMessageTimeout(hwnd, WM_SETICON, (IntPtr)0, small, SMTO_ABORTIFHUNG, 100, out result);
+    }
+
     /// <summary>Adds a window to the locked set without clearing the others (used by multi-select Pick).</summary>
     public static void AddTargetWindow(IntPtr hwnd, uint pid)
     {
+        AddTargetWindow(hwnd, pid, false);
+    }
+
+    private static void AddTargetWindow(IntPtr hwnd, uint pid, bool auto)
+    {
+        if (auto && (!enabled || Config == null || !Config.AutoDetectGames)) return;
         if (hwnd == IntPtr.Zero || pid == 0) return;
         if (IsSelfPid(pid))
         {
-            Log("[WARN] Cannot lock ProcessSuspender itself - pick another window.");
+            if (!auto) Log("[WARN] Cannot lock ProcessSuspender itself - pick another window.");
             return;
         }
         if (IsNeverSuspendPid(pid))
         {
-            Log("[WARN] \"" + DescribeProcess((int)pid) + "\" is in the never-suspend list - not locking it.");
+            if (!auto) Log("[WARN] \"" + DescribeProcess((int)pid) + "\" is in the never-suspend list - not locking it.");
             return;
         }
         lock (StateLock)
         {
             if (FindWindowTarget(hwnd) != null) return;
+            // Auto-detection locks one window per game process; never duplicate a
+            // process the user already locked through another window.
+            if (auto)
+            {
+                foreach (WindowTarget existing in WindowTargets)
+                    if (existing.Pid == pid) return;
+            }
+            // A manual lock also overrides an earlier manual-unlock suppression.
+            AutoGameSuppressed.Remove((int)pid);
             targetName = null;
             NamePids.Clear();
-            WindowTarget t = new WindowTarget { Hwnd = hwnd, Pid = pid };
+            WindowTarget t = new WindowTarget { Hwnd = hwnd, Pid = pid, Auto = auto };
             WindowTargets.Add(t);
             OpenHandleLocked((int)pid);
             Log("[INFO] Added locked window " + DescribeProcess((int)pid) + " (pid " + pid + "). Total: " + WindowTargets.Count);
         }
-        PersistLockedProcesses();
+        EnsureWindowIcon(hwnd, pid, IntPtr.Zero);
+        if (!auto) PersistLockedProcesses();
         NotifyTargetsChanged();
+    }
+
+    /// <summary>Records that the user unlocked pid, so auto-detection leaves this process instance alone. Caller must hold StateLock.</summary>
+    private static void SuppressAutoLockLocked(int pid)
+    {
+        DateTime st;
+        if (!HandleStartTimes.TryGetValue(pid, out st) || st == DateTime.MinValue)
+            st = GetProcessStartTime(pid);
+        AutoGameSuppressed[pid] = st;
     }
 
     /// <summary>Adds (or removes, if focused) the given window to the locked set. Returns a short result message.</summary>
@@ -814,11 +1008,14 @@ public static class ProcessSuspenderApp
             return proc + " is in the never-suspend list - not locked";
         }
         string result;
+        bool added = false;
         lock (StateLock)
         {
             WindowTarget existing = FindWindowTarget(hwnd);
             if (existing != null)
             {
+                SuppressAutoLockLocked((int)existing.Pid);
+                minSeenAt.Remove(existing.Hwnd);
                 WindowTargets.Remove(existing);
                 DropHandleLocked((int)existing.Pid);
                 if (existing.ChildrenLive) DropChildrenOf((int)existing.Pid);
@@ -828,6 +1025,7 @@ public static class ProcessSuspenderApp
             }
             else
             {
+                AutoGameSuppressed.Remove((int)pid);
                 targetName = null;
                 NamePids.Clear();
                 WindowTarget t = new WindowTarget { Hwnd = hwnd, Pid = pid };
@@ -836,8 +1034,10 @@ public static class ProcessSuspenderApp
                 string name2 = DescribeProcess((int)pid);
                 Log("[INFO] Locked " + name2 + " (pid " + pid + "). Total locked: " + WindowTargets.Count);
                 result = "Locked " + name2;
+                added = true;
             }
         }
+        if (added) EnsureWindowIcon(hwnd, pid, IntPtr.Zero);
         PersistLockedProcesses();
         NotifyTargetsChanged();
         return result;
@@ -853,7 +1053,7 @@ public static class ProcessSuspenderApp
             Log("[WARN] No focused window to lock onto.");
             return null;
         }
-        if (pid == (uint)Process.GetCurrentProcess().Id)
+        if (IsSelfPid(pid))
         {
             Log("[WARN] Foreground window belongs to ProcessSuspender itself - bring the window to focus and try again.");
             return null;
@@ -868,6 +1068,8 @@ public static class ProcessSuspenderApp
         {
             if (index < 0 || index >= WindowTargets.Count) return;
             WindowTarget t = WindowTargets[index];
+            SuppressAutoLockLocked((int)t.Pid);
+            minSeenAt.Remove(t.Hwnd);
             WindowTargets.RemoveAt(index);
             DropHandleLocked((int)t.Pid);
             DropChildrenOf((int)t.Pid);
@@ -918,14 +1120,16 @@ public static class ProcessSuspenderApp
 
     /// <summary>
     /// The user pressed or released Alt+Tab / Win+Tab (a real switch gesture, as
-    /// detected by the keyboard hook). Gesture START only arms grace + origin
-    /// freeze bookkeeping. RELEASE never resumes blindly: the hook cannot know
-    /// which window was selected, and any speculative resume would run the game
-    /// while the user looks at another app. Instead the release only records
-    /// the pre-switch foreground and wakes the worker, which observes where the
-    /// shell actually landed: moved elsewhere = certain, the game stays frozen
-    /// (true zero); unchanged = ambiguous, the worker resumes the frozen target
-    /// without ever changing which window is in front. Esc-cancel and
+    /// detected by the keyboard hook). Gesture START only arms the hold: the
+    /// target keeps running while the switcher is open and is frozen by the
+    /// normal defocus rule once the gesture has ended. RELEASE never resumes
+    /// blindly: the hook cannot know which window was selected, and any
+    /// speculative resume would run the game while the user looks at another
+    /// app. Instead the release only records the pre-switch foreground and wakes
+    /// the worker, which observes where the shell actually landed: moved
+    /// elsewhere = certain, the game is left to the defocus rule; unchanged =
+    /// ambiguous, the worker resumes a frozen target without ever changing which
+    /// window is in front. Esc-cancel and
     /// mid-gesture clicks commit explicitly and skip everything. The low-level
     /// hook only flips flags and reads the foreground - never blocks, never
     /// touches StateLock.
@@ -941,13 +1145,11 @@ public static class ProcessSuspenderApp
         catch { }
         if (active)
         {
-            pendingForegroundSuspend = true;
             gestureCommitPid = 0; // new episode: drop any previous commit
             releasePending = false;
         }
         else
         {
-            pendingForegroundSuspend = false;
             // Committed release (Esc-cancel back home, or click-selected window
             // already foreground): the switch is decided without us. Skip the
             // resume entirely - zero blip. A frozen foreground window self-heals
@@ -1067,13 +1269,15 @@ public static class ProcessSuspenderApp
         //
         // If the gesture STARTED on a locked target and it is the only target,
         // the user was leaving it. An ambiguous landing means they did not come
-        // back (desktop/shell/cancelled animation): keep it frozen. The focused
-        // path resumes it if it does end up foreground, so this always heals.
+        // back (desktop/shell/cancelled animation): nothing to resume. The
+        // target was still running during the switcher, so the normal defocus
+        // rule freezes it once the hold ends. The focused path resumes it if it
+        // does end up foreground, so this always heals.
         uint origin = releaseOriginPid;
         if (origin != 0 && locked.Count == 1 && locked.Contains((int)origin))
         {
             releasePending = false;
-            try { Log("[INPUT] switch away from target (ambiguous, stays frozen)"); } catch { }
+            try { Log("[INPUT] switch away from target (ambiguous, defocus rule applies)"); } catch { }
             return;
         }
 
@@ -1106,8 +1310,8 @@ public static class ProcessSuspenderApp
         releaseZeroAt = DateTime.MinValue;
         // A stable foreground that is neither the pre-switch window nor the
         // origin nor a target: the shell did activate a window (explorer,
-        // shell-hosted UWP, teardown), so the switch went elsewhere. The target
-        // stays frozen - no blip.
+        // shell-hosted UWP, teardown), so the switch went elsewhere. No resume
+        // happens here, so there is no blip.
         if (fgPid != releaseFgBefore && fgPid != releaseOriginPid && !locked.Contains((int)fgPid))
         {
             try { Log("[INPUT] switch committed elsewhere (shell landing, no resume)"); } catch { }
@@ -1146,11 +1350,11 @@ public static class ProcessSuspenderApp
 
     // Foreground pid captured on a FRESH Alt/Win press (hook thread), i.e.
     // before the system can open the switcher and move the foreground away
-    // from the window the user is leaving. Lets the worker freeze the origin
-    // window at gesture start even though GetForegroundWindow already reports
-    // the switcher by the time the worker drains the flag. Two fast syscalls,
-    // no locks, no logging: hook-safe. Stale values are harmless: the worker
-    // only reads it while draining a pending gesture-start suspend.
+    // from the window the user is leaving. Lets the release decision know which
+    // window the gesture left, even though GetForegroundWindow already reports
+    // the switcher by the time the worker runs. Two fast syscalls, no locks, no
+    // logging: hook-safe. Stale values are harmless: the worker only reads it
+    // during a release decision.
     private static volatile uint originSwitchPid;
 
     // Commit pid for the gesture release (hook thread writes, hook reads):    // Esc during a gesture = cancel (shell returns to the origin window);
@@ -1254,69 +1458,6 @@ public static class ProcessSuspenderApp
         }
         try { ResumeSuspended(reason); }
         catch { }
-    }
-
-    /// <summary>Suspends the locked target that still owns the foreground window
-    /// at gesture start (worker thread, deferred from the keyboard hook).</summary>
-    private static void SuspendForegroundTarget(string reason)
-    {
-        IntPtr fg = GetForegroundWindow();
-        if (fg == IntPtr.Zero) return;
-        uint fgPid;
-        GetWindowThreadProcessId(fg, out fgPid);
-        if (fgPid == 0) return;
-        SuspendTargetPid((int)fgPid, reason);
-    }
-
-    /// <summary>Suspends the gesture origin window (captured at Alt/Win press,
-    /// before the switcher stole the foreground). Skipped when the origin is
-    /// already foreground again (user cancelled back) - the normal focused
-    /// logic owns that case. Runs on the worker thread.</summary>
-    private static void SuspendOriginTarget(string reason)
-    {
-        uint origin = originSwitchPid;
-        if (origin == 0) return;
-        try
-        {
-            IntPtr fg = GetForegroundWindow();
-            uint fgPid = 0;
-            if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgPid);
-            if (fgPid == origin) return; // back home (or never left): don't touch
-        }
-        catch { }
-        SuspendTargetPid((int)origin, reason);
-    }
-
-    /// <summary>Shared freeze-one-pid body for the deferred gesture-start suspends.
-    /// Caller is the worker thread (may block briefly on StateLock).</summary>
-    private static void SuspendTargetPid(int pid, string reason)
-    {
-        if (pid <= 0) return;
-        if (IsSelfPid((uint)pid)) return;
-        bool eco = IsEcoMode();
-        IntPtr h = IntPtr.Zero;
-        lock (StateLock)
-        {
-            if (!Handles.ContainsKey(pid) || IsFrozenLocked(pid)) return;
-            h = Handles[pid];
-        }
-        if (h == IntPtr.Zero) return;
-        if (IsNeverSuspendPid((uint)pid)) return;
-        if (eco)
-        {
-            lock (StateLock)
-            {
-                if (!Handles.TryGetValue(pid, out h)) return;
-                if (IsFrozenLocked(pid)) return;
-                ApplyEcoLocked(pid, h);
-            }
-            return;
-        }
-        if (NtSuspendProcess(h) == 0)
-        {
-            lock (StateLock) Suspended.Add(pid);
-            Log("[SUSPEND] " + DescribeProcess(pid) + " (pid " + pid + ") - " + reason);
-        }
     }
 
     /// <summary>
@@ -1523,10 +1664,13 @@ public static class ProcessSuspenderApp
         match = "fallback unmappable button";
         return true;
         }
-        // No button data at all (Legacy/Unknown mode with an empty cache, or a
-        // totally failed enumeration): buttons cannot be told apart, so resume
-        // first and let the worker re-suspend if the click was not a switch-back.
-        match = "fallback buttons=" + buttonCount + " stale=" + stale + " trayMode=" + trayMode;
+        // Empty cache. A fresh (non-stale) cache is a complete enumeration with
+        // no buttons, so the click cannot be the target's button: stay frozen.
+        // A stale cache (Legacy/Unknown mode, failed enumeration) cannot tell
+        // buttons apart, so resume first and let the worker re-suspend if the
+        // click was not a switch-back.
+        if (!stale) { match = ""; return false; }
+        match = "fallback buttons=0 stale=True trayMode=" + trayMode;
         return true;
     }
 
@@ -1774,7 +1918,8 @@ public static class ProcessSuspenderApp
                 lock (taskbarButtons) btnCopy = new List<TrayButtonInfo>(taskbarButtons);
                 foreach (TrayButtonInfo b in btnCopy)
                 {
-                    if (MatchButtonToTarget(b.Name ?? "", b.AppPath ?? "", exes, titles) != null)
+                    string verdict = MatchButtonToTarget(b.Name ?? "", b.AppPath ?? "", exes, titles);
+                    if (verdict == "appid" || verdict == "title")
                     { present = true; break; }
                 }
             }
@@ -1811,7 +1956,8 @@ public static class ProcessSuspenderApp
                 if (Handles.TryGetValue(pid, out h))
                 {
                     RestoreEcoLocked(pid, h);
-                    lastRestoreAt[pid] = DateTime.UtcNow;
+                    if (!Throttled.Contains(pid))
+                        lastRestoreAt[pid] = DateTime.UtcNow;
                     Log("[ECO-RESTORE] " + DescribeProcess(pid) + " (pid " + pid + ") - " + reason);
                 }
             }
@@ -1825,6 +1971,9 @@ public static class ProcessSuspenderApp
     /// on the next tick if the target is foreground again.</summary>
     public static void OnSessionLocked()
     {
+        // Disabled means "do not suspend"; only the defocus poll respects that
+        // today, so guard the explicit lock path too.
+        if (!enabled || Config == null) return;
         bool eco = IsEcoMode();
         List<int> pids;
         lock (StateLock) pids = Handles.Keys.ToList();
@@ -1885,15 +2034,113 @@ public static class ProcessSuspenderApp
 
     private static DateTime taskbarDetectAt = DateTime.MinValue;
 
+    // Event-driven UIA refresh. The UIA walk is the costliest periodic work here
+    // (it wrote about 200 ops/s while polling). Explorer raises a structure-changed
+    // event when a taskbar button is added, removed or reordered. The handler runs
+    // on a UIA thread, so it only opens a short dirty window; the worker walks
+    // every 500 ms while that window is open. A 4.5 s fallback walk keeps the cache
+    // inside the hook's 5 s freshness limit (the 250 ms worker tick and walk time
+    // use the remaining margin). If no subscription succeeds, the old adaptive
+    // cadence (1 s for 15 s after a foreground change, else 4.5 s) applies.
+    private const int TaskbarDirtyWindowMs = 1500;
+    private static long taskbarDirtyUntilTicks;
+    private static volatile bool taskbarEventsActive;
+    private static readonly List<IntPtr> taskbarSubscribedBars = new List<IntPtr>();
+    private static readonly List<AutomationElement> taskbarSubscribedRoots = new List<AutomationElement>();
+    private static readonly StructureChangedEventHandler taskbarStructureHandler = OnTaskbarStructureChanged;
+    private static DateTime taskbarSubscribeAt = DateTime.MinValue;
+
+    private static void OnTaskbarStructureChanged(object sender, StructureChangedEventArgs e)
+    {
+        MarkTaskbarDirty();
+    }
+
+    /// <summary>Opens the dirty window: the worker walks the taskbar often until it closes.</summary>
+    private static void MarkTaskbarDirty()
+    {
+        try { Interlocked.Exchange(ref taskbarDirtyUntilTicks, DateTime.UtcNow.AddMilliseconds(TaskbarDirtyWindowMs).Ticks); }
+        catch { }
+    }
+
+    // Taskbar frame element per tray handle, cached so the walk does not re-search the
+    // UIA tree every time. Worker-thread only; the lock is cheap insurance.
+    private static readonly Dictionary<IntPtr, AutomationElement> taskbarFrames = new Dictionary<IntPtr, AutomationElement>();
+    private static volatile bool taskbarFrameInvalid;
+
+    private static AutomationElement TaskbarFrameFor(IntPtr tray)
+    {
+        lock (taskbarFrames)
+        {
+            AutomationElement cached;
+            if (taskbarFrames.TryGetValue(tray, out cached) && cached != null) return cached;
+        }
+        AutomationElement root = AutomationElement.FromHandle(tray);
+        if (root == null) return null;
+        AutomationElement frame = root.FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ClassNameProperty, "Taskbar.TaskbarFrameAutomationPeer"));
+        // Another Windows build has no frame peer: fall back to the whole tray, uncached.
+        if (frame == null) return root;
+        lock (taskbarFrames) taskbarFrames[tray] = frame;
+        return frame;
+    }
+
+    private static void ForgetTaskbarFrame(IntPtr tray)
+    {
+        lock (taskbarFrames) taskbarFrames.Remove(tray);
+    }
+
+    /// <summary>Worker-only: keeps one structure-changed subscription per live taskbar (UIA mode only).</summary>
+    private static void SyncTaskbarEvents(List<IntPtr> bars)
+    {
+        bool same = bars.Count == taskbarSubscribedBars.Count;
+        for (int i = 0; same && i < bars.Count; i++) same = bars[i] == taskbarSubscribedBars[i];
+        // Retry a subscription that produced nothing every 30 s; a changed bar list resubscribes at once.
+        // A walk that threw marks the subscription invalid so it is rebuilt on the frame element.
+        bool invalid = taskbarFrameInvalid;
+        if (same && !invalid && (taskbarEventsActive || (DateTime.UtcNow - taskbarSubscribeAt).TotalSeconds < 30)) return;
+        UnsubscribeTaskbarEvents();
+        taskbarFrameInvalid = false;
+        taskbarSubscribeAt = DateTime.UtcNow;
+        taskbarSubscribedBars.Clear();
+        taskbarSubscribedBars.AddRange(bars);
+        int failed = 0;
+        foreach (IntPtr bar in bars)
+        {
+            // A bar that cannot be subscribed is covered by the 4 s fallback walk.
+            try
+            {
+                AutomationElement root = TaskbarFrameFor(bar);
+                if (root == null) { failed++; continue; }
+                Automation.AddStructureChangedEventHandler(root, TreeScope.Subtree, taskbarStructureHandler);
+                taskbarSubscribedRoots.Add(root);
+            }
+            catch { failed++; }
+        }
+        taskbarEventsActive = taskbarSubscribedRoots.Count > 0;
+        Log("[TASKBAR] UIA structure events: " + (taskbarEventsActive ? "on" : "off")
+            + " (subscribed " + taskbarSubscribedRoots.Count + ", failed " + failed + ")");
+    }
+
+    private static void UnsubscribeTaskbarEvents()
+    {
+        taskbarEventsActive = false;
+        foreach (AutomationElement root in taskbarSubscribedRoots)
+        {
+            try { Automation.RemoveStructureChangedEventHandler(root, taskbarStructureHandler); }
+            catch { }
+        }
+        taskbarSubscribedRoots.Clear();
+    }
+
     private static void RefreshTaskbarButtons()
     {
-        // Adaptive cadence: the UIA walk is the most expensive periodic work
-        // here (tens of ms), and clicks only need fresh buttons around window
-        // switching. Refresh every 1s for 15s after any foreground change,
-        // every 4s once the foreground is stable.
-        long intervalMs = (DateTime.UtcNow - lastFgChangeAt).TotalSeconds < 15 ? 1000 : 4000;
-        if ((DateTime.UtcNow - taskbarButtonsCached).TotalMilliseconds < intervalMs) return;
-        taskbarButtonsCached = DateTime.UtcNow;
+        DateTime nowUtc = DateTime.UtcNow;
+        bool dirty = nowUtc.Ticks < Interlocked.Read(ref taskbarDirtyUntilTicks);
+        long intervalMs;
+        if (taskbarEventsActive) intervalMs = dirty ? 500 : 4500;
+        else intervalMs = (nowUtc - lastFgChangeAt).TotalSeconds < 15 ? 1000 : 4500;
+        if ((nowUtc - taskbarButtonsCached).TotalMilliseconds < intervalMs) return;
+        taskbarButtonsCached = nowUtc;
         // Enumerate buttons on every taskbar (primary + secondary monitors): a
         // click on another app's button on a secondary taskbar must be ignored too.
         List<IntPtr> bars;
@@ -1917,11 +2164,11 @@ public static class ProcessSuspenderApp
             return;
         }
         List<TrayButtonInfo> prevButtons;
-        lock (taskbarButtons)
-        {
-            prevButtons = new List<TrayButtonInfo>(taskbarButtons);
-            taskbarButtons.Clear();
-        }
+        lock (taskbarButtons) prevButtons = new List<TrayButtonInfo>(taskbarButtons);
+        // Walk into a private list and publish it in one swap at the end. Clearing
+        // the shared cache up front left the hook with zero buttons for the whole
+        // UIA walk, so a foreign click resumed the suspended game.
+        var fresh = new List<TrayButtonInfo>();
         bool failed = false;
         // Re-probe while undecided (Unknown) or downgraded (Legacy): a single
         // failed probe (taskbar busy, Explorer restarting) must not stick
@@ -1946,6 +2193,8 @@ public static class ProcessSuspenderApp
                 Log("[TASKBAR] tray mode re-probed: " + trayMode + " -> " + detected);
             trayMode = detected;
         }
+        if (trayMode == TrayMode.Uia) SyncTaskbarEvents(bars);
+        else UnsubscribeTaskbarEvents();
         if (trayMode == TrayMode.Uia || trayMode == TrayMode.Win32Button)
         {
             bool attempted = false;
@@ -1962,8 +2211,8 @@ public static class ProcessSuspenderApp
                 if (!alive) continue;
                 attempted = true;
                 bool ok;
-                if (trayMode == TrayMode.Uia) ok = FillFromUia(bar);
-                else ok = FillFromWin32(bar);
+                if (trayMode == TrayMode.Uia) ok = FillFromUia(bar, fresh);
+                else ok = FillFromWin32(bar, fresh);
                 if (!ok) failed = true;
             }
             if (!attempted) failed = true; // no live bar to verify against
@@ -1972,35 +2221,22 @@ public static class ProcessSuspenderApp
         {
             failed = true; // Legacy: no buttons, hook keeps old resume-first behaviour
         }
-        if (failed)
+        // A failed enumeration must not wipe the last-good cache: with zero
+        // buttons every taskbar click (Start included) would resume-first
+        // until the next successful tick. A "successful" walk that found zero
+        // buttons while we previously had some is bogus too (Start-menu
+        // animation tears down the XAML tree for a tick): keep last-good and
+        // report stale. A genuinely empty taskbar (prev also empty) publishes
+        // as empty.
+        if (fresh.Count == 0 && prevButtons.Count > 0)
         {
-            // A failed enumeration must not wipe the last-good cache: with zero
-            // buttons every taskbar click (Start included) would resume-first
-            // until the next successful tick.
-            lock (taskbarButtons)
-            {
-                if (taskbarButtons.Count == 0 && prevButtons.Count > 0)
-                    taskbarButtons.AddRange(prevButtons);
-            }
+            fresh.AddRange(prevButtons);
+            failed = true;
         }
-        else
+        lock (taskbarButtons)
         {
-            // A "successful" walk that found zero buttons while we previously
-            // had some is bogus too (Start-menu animation tears down the XAML
-            // tree for a tick). Keep last-good and report stale instead of
-            // emptying the cache. A genuinely empty taskbar (prev also empty)
-            // still clears normally.
-            bool emptied = false;
-            lock (taskbarButtons) emptied = taskbarButtons.Count == 0;
-            if (emptied && prevButtons.Count > 0)
-            {
-                lock (taskbarButtons)
-                {
-                    if (taskbarButtons.Count == 0)
-                        taskbarButtons.AddRange(prevButtons);
-                }
-                failed = true;
-            }
+            taskbarButtons.Clear();
+            taskbarButtons.AddRange(fresh);
         }
         taskbarButtonsStale = failed;
         if (!failed) lastButtonSuccessAt = DateTime.UtcNow;
@@ -2017,6 +2253,7 @@ public static class ProcessSuspenderApp
             lock (HookCacheLock) { exes = hookTargetExePaths.Count; titles = hookTargetTitles.Count; }
             lock (TaskbarLock) sysAreas = hookSystemRects.Count;
             string s = "trayMode=" + trayMode + " buttons=" + buttons + " stale=" + taskbarButtonsStale
+                + " uiaEvents=" + (taskbarEventsActive ? "on" : "off")
                 + " targetExe=" + exes + " targetTitles=" + titles + " sysAreas=" + sysAreas
                 + " targetBtn=" + hookTargetButtonPresent + " recent=" + hookButtonsRecent;
             if (s != lastTrayCacheLog)
@@ -2070,69 +2307,60 @@ public static class ProcessSuspenderApp
     }
 
     /// <summary>Fills taskbarButtons from one taskbar via UIA. Returns false when the walk failed.</summary>
-    private static bool FillFromUia(IntPtr tray)
+    private static bool FillFromUia(IntPtr tray, List<TrayButtonInfo> output)
     {
-        List<TrayButtonInfo> fresh = new List<TrayButtonInfo>();
+        // One cached FindAll replaces the recursive walk. The provider returns
+        // class, name, id and rectangle for every control in a single call, not
+        // several cross-process calls per element. That was the source of the
+        // taskbar's write load. Failures return false, so the cache goes stale
+        // instead of publishing a partial list.
+        // Fills the worker's private list; RefreshTaskbarButtons publishes it
+        // to the hook in one swap, so the hook never sees a half-built cache.
         try
         {
-            AutomationElement root = AutomationElement.FromHandle(tray);
+            // Task buttons live under the taskbar frame peer (cached; see TaskbarFrameFor).
+            AutomationElement root = TaskbarFrameFor(tray);
             if (root == null) return false;
-            var walker = TreeWalker.ControlViewWalker;
-            // Walk WITHOUT holding taskbarButtons: the UIA walk can take
-            // 50-200ms and the mouse hook needs that lock per click. Holding
-            // it here stalls all mouse input (jumpy cursor).
-            FillUiaWalk(root, walker, fresh);
-            lock (taskbarButtons)
+            int before = output.Count;
+            var cache = new CacheRequest();
+            cache.Add(AutomationElement.ClassNameProperty);
+            cache.Add(AutomationElement.NameProperty);
+            cache.Add(AutomationElement.AutomationIdProperty);
+            cache.Add(AutomationElement.BoundingRectangleProperty);
+            using (cache.Activate())
             {
-                taskbarButtons.AddRange(fresh);
+                AutomationElementCollection all = root.FindAll(TreeScope.Descendants, Automation.ControlViewCondition);
+                for (int i = 0; i < all.Count; i++)
+                {
+                    try
+                    {
+                        AutomationElement el = all[i];
+                        string cls = el.Cached.ClassName ?? "";
+                        if (!cls.Contains("TaskListButton")) continue;
+                        System.Windows.Rect r = el.Cached.BoundingRectangle;
+                        if (r.Width > 0 && r.Height > 0)
+                        {
+                            output.Add(new TrayButtonInfo
+                            {
+                                Left = (int)r.Left, Top = (int)r.Top,
+                                Right = (int)(r.Left + r.Width), Bottom = (int)(r.Top + r.Height),
+                                Name = el.Cached.Name,
+                                AppPath = el.Cached.AutomationId ?? ""
+                            });
+                        }
+                    }
+                    catch { }
+                }
             }
+            // Zero buttons usually means the cached frame went stale; search again next walk.
+            if (output.Count == before) ForgetTaskbarFrame(tray);
             return true;
         }
-        catch { return false; }
+        catch { taskbarFrameInvalid = true; ForgetTaskbarFrame(tray); return false; }
     }
 
-    private static void FillUiaWalk(AutomationElement parent, TreeWalker walker, List<TrayButtonInfo> output)
+    private static bool FillFromWin32(IntPtr tray, List<TrayButtonInfo> output)
     {
-        // Every UIA call can throw COM exceptions, especially while the shell
-        // is animating (Start menu opening/closing). An unguarded throw here
-        // used to fail the whole enumeration, marking the cache stale exactly
-        // when the user clicks Start - and the stale fallback then woke the game.
-        AutomationElement el;
-        try { el = walker.GetFirstChild(parent); }
-        catch { return; }
-        while (el != null)
-        {
-            try
-            {
-                string cls = el.Current.ClassName ?? "";
-                if (cls.Contains("TaskListButton"))
-                {
-                    System.Windows.Rect r = el.Current.BoundingRectangle;
-                    if (r.Width > 0 && r.Height > 0)
-                    {
-                        output.Add(new TrayButtonInfo
-                        {
-                            Left = (int)r.Left, Top = (int)r.Top,
-                            Right = (int)(r.Left + r.Width), Bottom = (int)(r.Top + r.Height),
-                            Name = el.Current.Name,
-                            AppPath = el.Current.AutomationId ?? ""
-                        });
-                    }
-                }
-                else
-                {
-                    FillUiaWalk(el, walker, output);
-                }
-            }
-            catch { }
-            try { el = walker.GetNextSibling(el); }
-            catch { break; }
-        }
-    }
-
-    private static bool FillFromWin32(IntPtr tray)
-    {
-        var fresh = new List<TrayButtonInfo>();
         try
         {
             foreach (IntPtr c in DescendantWindows(tray))
@@ -2144,14 +2372,12 @@ public static class ProcessSuspenderApp
                 if (!GetWindowRect(c, out r)) continue;
                 var tb = new StringBuilder(256);
                 GetWindowText(c, tb, tb.Capacity);
-                fresh.Add(new TrayButtonInfo
+                output.Add(new TrayButtonInfo
                 {
                     Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom,
                     Name = tb.ToString()
                 });
             }
-            lock (taskbarButtons)
-                taskbarButtons.AddRange(fresh);
             return true;
         }
         catch { return false; }
@@ -2397,6 +2623,7 @@ public static class ProcessSuspenderApp
         {
             LogBuffer.Add(line);
             while (LogBuffer.Count > LogCapacity) LogBuffer.RemoveAt(0);
+            logVersion++;
             // Never do file I/O on the caller thread (hooks call Log): queue it,
             // the worker flushes once per second.
             if (logToFile && logFilePath.Length > 0)
@@ -2423,9 +2650,13 @@ public static class ProcessSuspenderApp
         catch { }
     }
 
-    public static string[] GetLogLines()
+    public static string[] GetLogLines(out int version)
     {
-        lock (LogLock) return LogBuffer.ToArray();
+        lock (LogLock)
+        {
+            version = logVersion;
+            return LogBuffer.ToArray();
+        }
     }
 
     // ---- Event-driven wakeups (foreground / minimize WinEvents) ----
@@ -2487,24 +2718,44 @@ public static class ProcessSuspenderApp
         }
     }
 
-    /// <summary>Start/stop WinEvent watchers to match whether any target is locked.</summary>
-    public static void EnsureEventWatcherState()
+    /// <summary>
+    /// Start/stop WinEvent watchers to match whether any target is locked.
+    /// Must run on the UI thread: WINEVENT_OUTOFCONTEXT callbacks are delivered
+    /// to the installing thread's message queue, so installing them on the
+    /// worker thread (which never pumps messages) silently disables event wakeups.
+    /// </summary>
+    private static DateTime lastEventWatcherTry = DateTime.MinValue;
+
+    public static void SyncEventWatcher()
     {
-        if (HasLockedTargets())
+        try
         {
-            if (fgEventHook == IntPtr.Zero && minEventHook == IntPtr.Zero)
-                try { StartEventWatcher(); } catch { }
+            if (HasLockedTargets())
+            {
+                if (fgEventHook == IntPtr.Zero || minEventHook == IntPtr.Zero)
+                {
+                    // If one hook keeps failing, don't tear down and re-register
+                    // the working one (and spam the log) every 500ms tick.
+                    DateTime now = DateTime.UtcNow;
+                    if ((now - lastEventWatcherTry).TotalSeconds >= 5)
+                    {
+                        lastEventWatcherTry = now;
+                        StartEventWatcher();
+                    }
+                }
+            }
+            else
+            {
+                StopEventWatcher();
+                lastEventWatcherTry = DateTime.MinValue;
+            }
         }
-        else
-        {
-            try { StopEventWatcher(); } catch { }
-        }
+        catch { }
     }
 
     private static void NotifyTargetsChanged()
     {
         try { wakeEvent.Set(); } catch { }
-        try { EnsureEventWatcherState(); } catch { }
         try { if (TargetsChanged != null) TargetsChanged(); } catch { }
     }
 
@@ -2552,7 +2803,8 @@ public static class ProcessSuspenderApp
         IntPtr hwnd = IntPtr.Zero;
         lock (MinEventLock)
         {
-            if ((DateTime.UtcNow - lastMinAt).TotalMilliseconds >= 2000) return false;
+            double age = (DateTime.UtcNow - lastMinAt).TotalMilliseconds;
+            if (age >= 2000 || age < MinimizeSuspendDelayMs) return false;
             hwnd = lastMinHwnd;
         }
         if (hwnd == IntPtr.Zero) return false;
@@ -2564,6 +2816,404 @@ public static class ProcessSuspenderApp
         }
         catch { }
         return false;
+    }
+
+    // ---- auto game detection ----
+    // Processes that are never treated as games by auto-detection. Launchers,
+    // browsers and media players can also go fullscreen with a 3D API loaded,
+    // so they must not be auto-locked.
+    private static readonly string[] AutoLockExcludedNames = new string[]
+    {
+        "processsuspender",
+        "explorer", "dwm",
+        // Browsers
+        "chrome", "msedge", "firefox", "opera", "brave", "vivaldi", "chromium", "iexplore", "safari",
+        // Media players
+        "vlc", "mpv", "wmplayer", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64",
+        "potplayer", "potplayer64", "potplayermini", "potplayermini64",
+        "video.ui", "music.ui", "movies & tv", "applicationframehost",
+        // Productivity / chat / streaming
+        "code", "code - insiders", "discord", "spotify", "netflix", "zoom", "teams", "ms-teams",
+        "webex", "skype", "slack", "obs", "obs32", "obs64", "exchange", "outlook",
+        // Windows shell/input surfaces that can own a fullscreen window
+        "textinputhost", "shellhost", "startmenuexperiencehost", "searchhost", "searchapp",
+        "lockapp", "shellexperiencehost", "systemsettings", "backgroundtaskhost", "crossdeviceservicehost",
+        // Steam tools / overlays / frame-pacing utilities (not games)
+        "framepacer", "losslessscaling", "wallpaper32", "wallpaper64", "wallpaper_engine",
+        "gameoverlayui", "steamvr", "vrserver", "vrmonitor", "vrdashboard", "vrcompositor",
+        // Game launchers (not games)
+        "steam", "steamwebhelper", "epicgameslauncher", "epicwebhelper", "eadesktop", "origin",
+        "upc", "battle.net", "battle.net helper", "galaxyclient", "goggalaxy", "itch", "itchio",
+        "riotclient", "riotclientux", "ubisoftconnect", "ubisoftgamelauncher",
+        "bethesdanetlauncher", "rockstargameslauncher", "rockstar games launcher",
+    };
+
+    // Directories that games are installed into by the major stores/launchers.
+    private static readonly string[] GameInstallPathMarkers = new string[]
+    {
+        "\\steamapps\\common\\",
+        "\\steamapps\\workshop\\",
+        "\\epic games\\",
+        "\\gog games\\",
+        "\\gog galaxy\\games\\",
+        "\\xboxgames\\",
+        "\\riot games\\",
+        "\\ubisoft game launcher\\games\\",
+        "\\ea games\\",
+        "\\origin games\\",
+        "\\itch\\apps\\",
+        "\\amazon games\\",
+        "\\paradox interactive\\",
+        "\\square enix\\",
+        "\\2k games\\",
+        "\\capcom\\",
+        "\\bandai namco\\",
+        "\\cd projekt red\\",
+        "\\sega\\",
+        "\\humble games\\",
+    };
+
+    private sealed class AutoGameCandidate
+    {
+        public IntPtr Hwnd;
+        public uint Pid;
+        public string Title;
+        public int Area;
+    }
+
+    /// <summary>True when the executable lives in a known game install directory.</summary>
+    private static bool IsGameInstallPath(string exePath)
+    {
+        if (string.IsNullOrEmpty(exePath)) return false;
+        string p = exePath.Replace('/', '\\').ToLowerInvariant();
+        foreach (string marker in GameInstallPathMarkers)
+            if (p.IndexOf(marker, StringComparison.Ordinal) >= 0) return true;
+        return false;
+    }
+
+    /// <summary>True when the process is a known non-game app (browser, launcher, ...).</summary>
+    private static bool IsAutoLockExcluded(string processName)
+    {
+        if (string.IsNullOrEmpty(processName)) return true;
+        string n = processName.Trim();
+        if (n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            n = n.Substring(0, n.Length - 4);
+        foreach (string e in AutoLockExcludedNames)
+            if (n.Equals(e, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>True when the executable is a Windows system binary (never a game, e.g. TextInputHost).</summary>
+    private static bool IsWindowsSystemPath(string exePath)
+    {
+        if (string.IsNullOrEmpty(exePath)) return false;
+        string winDir = "";
+        try { winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows); } catch { }
+        if (string.IsNullOrEmpty(winDir)) return false;
+        string p = exePath.Replace('/', '\\');
+        string w = winDir.Replace('/', '\\').TrimEnd('\\') + "\\";
+        return p.StartsWith(w, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>A captionless, non-maximized, non-minimized window that covers its whole monitor is fullscreen.</summary>
+    private static bool IsFullscreenGameStyle(bool iconic, bool zoomed, long style)
+    {
+        if (iconic || zoomed) return false;
+        return (style & WS_CAPTION) != WS_CAPTION;
+    }
+
+    /// <summary>True when the window rectangle covers the monitor (small tolerance for borders).</summary>
+    private static bool CoversMonitor(RECT w, RECT m)
+    {
+        const int tol = 4;
+        if (w.Right - w.Left <= 0 || w.Bottom - w.Top <= 0) return false;
+        return w.Left <= m.Left + tol && w.Top <= m.Top + tol
+            && w.Right >= m.Right - tol && w.Bottom >= m.Bottom - tol;
+    }
+
+    /// <summary>WinRT/shell window classes that can be fullscreen but are never games.</summary>
+    private static bool IsSystemWindowClass(IntPtr hwnd)
+    {
+        try
+        {
+            var sb = new StringBuilder(128);
+            if (GetClassName(hwnd, sb, sb.Capacity) == 0) return false;
+            string cls = sb.ToString();
+            return cls.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)
+                || cls.Equals("ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase)
+                || cls.Equals("Progman", StringComparison.OrdinalIgnoreCase)
+                || cls.Equals("WorkerW", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static long GetWindowStyleSafe(IntPtr hwnd)
+    {
+        try
+        {
+            IntPtr v = IntPtr.Size == 8 ? GetWindowLongPtr64(hwnd, GWL_STYLE) : GetWindowLong32(hwnd, GWL_STYLE);
+            return v.ToInt64();
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>True when the process has a 3D graphics API loaded (D3D/OpenGL/Vulkan). Cached per process instance.</summary>
+    private static bool HasGraphicsModuleCached(int pid)
+    {
+        DateTime start = GetProcessStartTime(pid);
+        lock (StateLock)
+        {
+            DateTime cachedStart;
+            if (GraphicsProbeStart.TryGetValue(pid, out cachedStart))
+            {
+                if (cachedStart == start) return GraphicsProbeResult.Contains(pid);
+                GraphicsProbeStart.Remove(pid);
+                GraphicsProbeResult.Remove(pid);
+            }
+        }
+        bool found = false;
+        try
+        {
+            using (Process p = Process.GetProcessById(pid))
+            {
+                foreach (ProcessModule m in p.Modules)
+                {
+                    string n = m.ModuleName;
+                    if (n == null) continue;
+                    n = n.ToLowerInvariant();
+                    if (n == "d3d8.dll" || n == "d3d9.dll" || n == "d3d10.dll" || n == "d3d10_1.dll"
+                        || n == "d3d11.dll" || n == "d3d12.dll" || n == "opengl32.dll"
+                        || n == "vulkan-1.dll")
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        catch { }
+        lock (StateLock)
+        {
+            if (GraphicsProbeStart.Count > 256)
+            {
+                GraphicsProbeStart.Clear();
+                GraphicsProbeResult.Clear();
+            }
+            GraphicsProbeStart[pid] = start;
+            if (found) GraphicsProbeResult.Add(pid);
+            else GraphicsProbeResult.Remove(pid);
+        }
+        return found;
+    }
+
+    /// <summary>Visible top-level titled windows grouped by process (one candidate per pid, preferring the main/largest window).</summary>
+    private static List<AutoGameCandidate> EnumAutoGameCandidates()
+    {
+        var byPid = new Dictionary<uint, AutoGameCandidate>();
+        try
+        {
+            EnumWindows(delegate(IntPtr h, IntPtr lp)
+            {
+                try
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    if (GetWindow(h, GW_OWNER) != IntPtr.Zero) return true;
+                    string title = GetWindowTitle(h);
+                    if (title.Length == 0) return true;
+                    uint pid;
+                    if (GetWindowThreadProcessId(h, out pid) == 0 || pid == 0) return true;
+                    RECT r;
+                    GetWindowRect(h, out r);
+                    int area = Math.Max(0, r.Right - r.Left) * Math.Max(0, r.Bottom - r.Top);
+                    AutoGameCandidate cur;
+                    bool iconic = IsIconic(h);
+                    if (!byPid.TryGetValue(pid, out cur))
+                    {
+                        byPid[pid] = new AutoGameCandidate { Hwnd = h, Pid = pid, Title = title, Area = area };
+                    }
+                    else
+                    {
+                        bool curIconic = IsIconic(cur.Hwnd);
+                        if ((!iconic && curIconic) || (iconic == curIconic && area > cur.Area))
+                        {
+                            cur.Hwnd = h;
+                            cur.Title = title;
+                            cur.Area = area;
+                        }
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch { }
+        return new List<AutoGameCandidate>(byPid.Values);
+    }
+
+    private static bool HasWindowTargetFor(IntPtr hwnd, uint pid)
+    {
+        lock (StateLock)
+        {
+            foreach (WindowTarget t in WindowTargets)
+                if (t.Hwnd == hwnd || t.Pid == pid) return true;
+            return false;
+        }
+    }
+
+    private static bool IsAutoGameSuppressed(int pid)
+    {
+        DateTime st;
+        lock (StateLock)
+        {
+            if (!AutoGameSuppressed.TryGetValue(pid, out st)) return false;
+        }
+        if (st == DateTime.MinValue) return true;
+        DateTime live = GetProcessStartTime(pid);
+        if (live != DateTime.MinValue && live != st)
+        {
+            lock (StateLock)
+            {
+                DateTime s2;
+                if (AutoGameSuppressed.TryGetValue(pid, out s2) && s2 == st)
+                    AutoGameSuppressed.Remove(pid);
+            }
+            return false; // PID reused by a new process
+        }
+        return true;
+    }
+
+    private static void PruneAutoGameSuppressed()
+    {
+        List<KeyValuePair<int, DateTime>> snap;
+        lock (StateLock)
+        {
+            if (AutoGameSuppressed.Count == 0) return;
+            snap = new List<KeyValuePair<int, DateTime>>(AutoGameSuppressed);
+        }
+        var dead = new List<int>();
+        foreach (KeyValuePair<int, DateTime> kv in snap)
+        {
+            DateTime live = GetProcessStartTime(kv.Key);
+            if (live == DateTime.MinValue || (kv.Value != DateTime.MinValue && live != kv.Value))
+                dead.Add(kv.Key);
+        }
+        if (dead.Count == 0) return;
+        lock (StateLock)
+        {
+            foreach (int pid in dead)
+            {
+                DateTime cur;
+                if (AutoGameSuppressed.TryGetValue(pid, out cur))
+                {
+                    // Only drop entries that still belong to the observed dead/reused instance.
+                    bool same = false;
+                    foreach (KeyValuePair<int, DateTime> kv in snap)
+                        if (kv.Key == pid && kv.Value == cur) { same = true; break; }
+                    if (same) AutoGameSuppressed.Remove(pid);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes every auto-locked target (resuming it first). Manual locks are kept.
+    /// </summary>
+    private static void RemoveAutoLockedTargets(string reason)
+    {
+        var removed = new List<string>();
+        lock (StateLock)
+        {
+            AutoGameSuppressed.Clear();
+            for (int i = WindowTargets.Count - 1; i >= 0; i--)
+            {
+                WindowTarget t = WindowTargets[i];
+                if (!t.Auto) continue;
+                minSeenAt.Remove(t.Hwnd);
+                WindowTargets.RemoveAt(i);
+                DropHandleLocked((int)t.Pid);
+                if (t.ChildrenLive) DropChildrenOf((int)t.Pid);
+                removed.Add(DescribeProcess((int)t.Pid) + " (pid " + t.Pid + ")");
+            }
+        }
+        if (removed.Count == 0) return;
+        foreach (string r in removed)
+            Log("[AUTO] Unlocked auto-locked game " + r + reason);
+        NotifyTargetsChanged();
+    }
+
+    /// <summary>
+    /// Periodically scans running processes for games and adds them as locked
+    /// targets. Detection uses the install path (Steam/Epic/GOG/Xbox/...), or
+    /// a fullscreen captionless window covering its monitor with a 3D graphics
+    /// API loaded in a non-excluded process. The scan runs on the worker thread.
+    /// </summary>
+    private static void AutoDetectGamesTick()
+    {
+        if (Config == null || !Config.AutoDetectGames) return;
+        DateTime now = DateTime.UtcNow;
+        if ((now - lastAutoGameScan).TotalMilliseconds < 2000) return;
+        lastAutoGameScan = now;
+
+        string nameTarget;
+        lock (StateLock) nameTarget = targetName;
+        if (nameTarget != null) return; // process-name mode targets its own process
+        if (!string.IsNullOrEmpty(Config.ProcessName)) return;
+
+        PruneAutoGameSuppressed();
+        List<AutoGameCandidate> candidates = EnumAutoGameCandidates();
+        if (candidates.Count == 0) return;
+
+        int selfPid = 0;
+        try { selfPid = SelfPid; } catch { }
+
+        foreach (AutoGameCandidate c in candidates)
+        {
+            if ((int)c.Pid == selfPid) continue;
+            if (HasWindowTargetFor(c.Hwnd, c.Pid)) continue;
+            if (IsAutoGameSuppressed((int)c.Pid)) continue;
+
+            string procName = "";
+            string exePath = "";
+            try
+            {
+                using (Process p = Process.GetProcessById((int)c.Pid))
+                {
+                    procName = p.ProcessName;
+                    try { exePath = p.MainModule.FileName; } catch { }
+                }
+            }
+            catch { continue; }
+            if (IsAutoLockExcluded(procName)) continue;
+            if (IsNeverSuspendName(procName)) continue;
+            if (IsWindowsSystemPath(exePath)) continue;
+
+            bool isGame = IsGameInstallPath(exePath);
+            if (!isGame)
+            {
+                bool iconic = false, zoomed = false;
+                try { iconic = IsIconic(c.Hwnd); zoomed = IsZoomed(c.Hwnd); } catch { }
+                long style = GetWindowStyleSafe(c.Hwnd);
+                if (IsFullscreenGameStyle(iconic, zoomed, style) && !IsSystemWindowClass(c.Hwnd))
+                {
+                    RECT wr;
+                    if (GetWindowRect(c.Hwnd, out wr))
+                    {
+                        IntPtr mon = MonitorFromWindow(c.Hwnd, MONITOR_DEFAULTTONEAREST);
+                        if (mon != IntPtr.Zero)
+                        {
+                            MONITORINFO mi = new MONITORINFO();
+                            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                            if (GetMonitorInfo(mon, ref mi) && CoversMonitor(wr, mi.rcMonitor))
+                                isGame = HasGraphicsModuleCached((int)c.Pid);
+                        }
+                    }
+                }
+            }
+            if (!isGame) continue;
+
+            Log("[AUTO] Detected game " + procName + " (pid " + c.Pid + ", \"" + c.Title + "\") - locking automatically.");
+            AddTargetWindow(c.Hwnd, c.Pid, true);
+        }
     }
 
     private static void WorkerLoop()
@@ -2591,7 +3241,8 @@ public static class ProcessSuspenderApp
             // audio remute, log flush, missed events) on schedule.
             // When there is no locked target we don't need the foreground poll; hold
             // off longer and wake instantly when one is added (NotifyTargetsChanged).
-            int waitMs = HasLockedTargets() ? pollMs : 2000;
+            bool autoScan = Config != null && Config.AutoDetectGames;
+            int waitMs = HasLockedTargets() ? pollMs : (autoScan ? 1000 : 2000);
             if (releasePending)
             {
                 // Poll in short slices while the release decision is pending so
@@ -2605,6 +3256,13 @@ public static class ProcessSuspenderApp
                 int slice = remaining <= 0 ? 1 : Math.Min(remaining, 25);
                 if (slice < waitMs) waitMs = Math.Max(1, slice);
             }
+            DateTime minDue = pendingMinSuspendAt;
+            if (minDue != DateTime.MinValue)
+            {
+                int remaining = (int)Math.Ceiling((minDue - DateTime.UtcNow).TotalMilliseconds);
+                if (remaining < 1) remaining = 1;
+                if (remaining < waitMs) waitMs = Math.Max(1, remaining);
+            }
             try { wakeEvent.WaitOne(waitMs); }
             catch { try { Thread.Sleep(waitMs); } catch { } }
         }
@@ -2613,6 +3271,13 @@ public static class ProcessSuspenderApp
 
     private static void RunWorkerTick()
     {
+        pendingMinSuspendAt = DateTime.MinValue;
+        // Auto-lock running games even before anything is locked; once added they
+        // behave exactly like manually locked windows.
+        if (enabled && Config != null && Config.AutoDetectGames)
+        {
+            try { AutoDetectGamesTick(); } catch { }
+        }
         // No locked target: nothing to freeze/resume/watch. Stay idle and keep
         // the caches untouched until a target is locked.
         if (!HasLockedTargets())
@@ -2633,12 +3298,6 @@ public static class ProcessSuspenderApp
         {
             try { DrainPendingResume(); } catch { }
         }
-        if (pendingForegroundSuspend)
-        {
-            pendingForegroundSuspend = false;
-            try { SuspendOriginTarget("switch gesture started (origin)"); } catch { }
-            try { SuspendForegroundTarget("switch gesture started"); } catch { }
-        }
         RefreshHookCache();
 
         uint fgPid = 0;
@@ -2648,6 +3307,7 @@ public static class ProcessSuspenderApp
         {
             lastFgPid = fgPid;
             lastFgChangeAt = DateTime.UtcNow;
+            MarkTaskbarDirty();
             Log("[FG] foreground: pid " + fgPid + " (" + DescribeProcess((int)fgPid)
                 + "), title=\"" + GetWindowTitle(fg) + "\"");
         }
@@ -2731,12 +3391,50 @@ public static class ProcessSuspenderApp
         catch { }
 
         var alive = new HashSet<int>(ids);
+        // Child processes we suspended are also in Handles but are not named
+        // targets. Keep live descendants (like window mode does) instead of
+        // dropping and re-suspending them every second.
+        bool hasExtra = false;
+        lock (StateLock)
+        {
+            foreach (int pid in Handles.Keys)
+                if (!alive.Contains(pid)) { hasExtra = true; break; }
+        }
+        HashSet<int> keep = alive;
+        if (hasExtra)
+        {
+            List<ProcInfo> snap = SnapshotProcesses();
+            if (snap != null)
+            {
+                keep = new HashSet<int>(alive);
+                var stack = new Stack<int>(alive);
+                var index = new Dictionary<int, List<int>>();
+                foreach (ProcInfo p in snap)
+                {
+                    List<int> kids;
+                    if (!index.TryGetValue(p.Parent, out kids)) { kids = new List<int>(); index[p.Parent] = kids; }
+                    kids.Add(p.Pid);
+                }
+                while (stack.Count > 0)
+                {
+                    int cur = stack.Pop();
+                    List<int> kids;
+                    if (!index.TryGetValue(cur, out kids)) continue;
+                    foreach (int k in kids)
+                        if (keep.Add(k)) stack.Push(k);
+                }
+            }
+            else
+            {
+                keep = null; // no snapshot: keep extras until a later tick can verify
+            }
+        }
         lock (StateLock)
         {
             if (targetName == null || !targetName.Equals(nameCopy, StringComparison.OrdinalIgnoreCase)) return;
             foreach (int pid in Handles.Keys.ToList())
             {
-                if (!alive.Contains(pid))
+                if (keep != null && !keep.Contains(pid))
                     DropHandleLocked(pid);
                 else if (HasPidBeenReused(pid))
                 {
@@ -2768,6 +3466,7 @@ public static class ProcessSuspenderApp
                     WindowTarget reused = WindowTargets[i];
                     Log("[WARN] Locked pid " + reused.Pid + " was reused - removing stale lock.");
                     if (reused.ChildrenLive) DropChildrenOf((int)reused.Pid);
+                    minSeenAt.Remove(reused.Hwnd);
                     WindowTargets.RemoveAt(i);
                     DropHandleLocked((int)reused.Pid);
                     continue;
@@ -2777,6 +3476,7 @@ public static class ProcessSuspenderApp
                     dead.Add(WindowTargets[i]);
                     WindowTarget d = WindowTargets[i];
                     if (d.ChildrenLive) DropChildrenOf((int)d.Pid);
+                    minSeenAt.Remove(d.Hwnd);
                     WindowTargets.RemoveAt(i);
                     DropHandleLocked((int)d.Pid);
                 }
@@ -2900,6 +3600,7 @@ public static class ProcessSuspenderApp
 
     private static void TickWindowMode()
     {
+        pendingMinSuspendAt = DateTime.MinValue;
         bool holding = ComputeHolding();
         uint fgPid = ResolveForegroundPid();
         if (fgPid == 0) holding = true; // transient no-foreground reading
@@ -2924,16 +3625,46 @@ public static class ProcessSuspenderApp
                 // Minimizing is an explicit, stable signal (unlike a focus change
                 // that may flicker during switch animations), so a minimized
                 // target skips the settle delay in ApplyLocked and suspends
-                // almost immediately. A minimized window can also keep owning
-                // the foreground (nothing else takes it), so it counts as
-                // defocused too - unless ignoring minimizes, which keeps it running.
+                // quickly. It still waits MinimizeSuspendDelayMs first so the
+                // shell finishes the minimize transition and caches the taskbar
+                // icon while the window can answer - freezing mid-transition
+                // leaves the minimized button icon blank. A minimized window can
+                // also keep owning the foreground (nothing else takes it), so it
+                // counts as defocused too - unless ignoring minimizes, which
+                // keeps it running.
                 bool minimized = false;
                 try { minimized = IsIconic(t.Hwnd); } catch { }
                 if (!minimized) minimized = IsFreshMinEvent(t.Hwnd);
-                if (minimized) focused = ignoreMinimize;
+                bool minimizePending = false;
+                if (minimized && !ignoreMinimize)
+                {
+                    DateTime nowMs = DateTime.UtcNow;
+                    DateTime seen;
+                    if (!minSeenAt.TryGetValue(t.Hwnd, out seen))
+                    {
+                        seen = nowMs;
+                        minSeenAt[t.Hwnd] = seen;
+                    }
+                    DateTime due = seen.AddMilliseconds(MinimizeSuspendDelayMs);
+                    if (nowMs < due)
+                    {
+                        if (pendingMinSuspendAt == DateTime.MinValue || due < pendingMinSuspendAt)
+                            pendingMinSuspendAt = due;
+                        minimized = false;
+                        minimizePending = true;
+                    }
+                }
+                else
+                {
+                    minSeenAt.Remove(t.Hwnd);
+                }
                 bool wasSuspended = Suspended.Contains(pid) || Throttled.Contains(pid);
+                if (minimized) focused = ignoreMinimize;
+                // Keep a running window alive until the delay expires, but never
+                // resume one that was already frozen from an earlier defocus.
+                else if (minimizePending) focused = !wasSuspended;
                 ApplyLocked(pid, focused, fgPid, holding, minimized && !ignoreMinimize);
-                if (!focused && !holding)
+                if (!focused && !holding && !minimizePending)
                 {
                     // Re-scan only on the suspend transition or every 2s, never on every tick.
                     // The snapshot itself runs outside StateLock (see below).
@@ -2971,13 +3702,18 @@ public static class ProcessSuspenderApp
         try
         {
             int returned;
-            while (NtQuerySystemInformation(5 /*SystemProcessInformation*/, buf, len, out returned) == unchecked((int)0xC0000004) /*STATUS_INFO_LENGTH_MISMATCH*/)
+            int status;
+            while (true)
             {
+                status = NtQuerySystemInformation(5 /*SystemProcessInformation*/, buf, len, out returned);
+                if (status != unchecked((int)0xC0000004) /*STATUS_INFO_LENGTH_MISMATCH*/) break;
                 Marshal.FreeHGlobal(buf);
+                buf = IntPtr.Zero;
                 len = Math.Max(returned, len * 2);
-                buf = Marshal.AllocHGlobal(len);
                 if (len > (64 << 20)) return null; // runaway: give up, retry next tick
+                buf = Marshal.AllocHGlobal(len);
             }
+            if (status != 0 || buf == IntPtr.Zero) return null; // don't parse garbage on an error
             var list = new List<ProcInfo>(300);
             IntPtr cur = buf;
             while (true)
@@ -3029,13 +3765,13 @@ public static class ProcessSuspenderApp
     private static void SuspendDescendants(int pid, List<ProcInfo> snap, HashSet<int> seen)
     {
         seen.Add(pid);
-        int selfPid = Process.GetCurrentProcess().Id;
+        int selfPid = SelfPid;
         foreach (int cid in ChildPids(snap, pid))
         {
             if (cid == selfPid || !seen.Add(cid)) continue;
             // Snapshot names are free; the old path paid a Process lookup per child.
             if (IsNeverSuspendName(NameOf(snap, cid))) continue;
-            OpenHandleLocked(cid);
+            if (!Handles.ContainsKey(cid)) OpenHandleLocked(cid);
             ApplyLocked(cid, false, 0, false, false);
             SuspendDescendants(cid, snap, seen);
         }
@@ -3083,9 +3819,13 @@ public static class ProcessSuspenderApp
                 ApplyLocked(pid, focused, fgPid, holding, minimized && !ignoreMinimize);
                 if (!focused && !holding)
                 {
-                    if (!wasSuspended || doChildScan) toSuspendChildren.Add(pid);
+                    if (!wasSuspended || doChildScan)
+                    {
+                        toSuspendChildren.Add(pid);
+                        nameChildrenLive = true;
+                    }
                 }
-                else if (focused)
+                else if (focused && nameChildrenLive)
                 {
                     toDropChildren.Add(pid);
                 }
@@ -3093,7 +3833,21 @@ public static class ProcessSuspenderApp
         }
         foreach (int pid in toSuspendChildren) SuspendChildrenOf(pid);
         foreach (int pid in toDropChildren) DropChildrenOf(pid);
+        if (toDropChildren.Count > 0)
+        {
+            lock (StateLock)
+            {
+                // Stay armed while anything is still frozen (another unfocused
+                // target, or a descendant the drop failed to restore) so the
+                // next focused tick retries; idle once everything is restored.
+                nameChildrenLive = Suspended.Count > 0 || Throttled.Count > 0;
+            }
+        }
     }
+
+    // True while name-mode descendants may still be frozen (guards the
+    // per-tick drop snapshot; window targets track this per WindowTarget).
+    private static bool nameChildrenLive;
 
     private static void ApplyLocked(int pid, bool focused, uint fgPid, bool hold, bool minimized)
     {
@@ -3203,6 +3957,14 @@ public static class ProcessSuspenderApp
         }
         else
         {
+            // Last chance while the window still answers: make sure the taskbar
+            // has an icon to draw for the button after the freeze.
+            foreach (WindowTarget t in WindowTargets)
+            {
+                if ((int)t.Pid != pid) continue;
+                EnsureWindowIcon(t.Hwnd, (uint)pid, h);
+                break;
+            }
             if (NtSuspendProcess(h) == 0)
             {
                 Suspended.Add(pid);
@@ -3710,9 +4472,12 @@ public static class ProcessSuspenderApp
     private static void OpenHandleLocked(int pid)
     {
         if (pid <= 0) return;
+        // Already tracked: reopening would leak the old handle and the blind
+        // stale-suspend cleanup below would resume a process we suspended.
+        if (Handles.ContainsKey(pid)) return;
         try
         {
-            if (pid == Process.GetCurrentProcess().Id) return;
+            if (IsSelfPid((uint)pid)) return;
         }
         catch { }
         IntPtr h = OpenProcess(PROCESS_ALL, false, (uint)pid);
@@ -3868,6 +4633,7 @@ public static class ProcessSuspenderApp
         }
         Suspended.Clear();
         Throttled.Clear();
+        nameChildrenLive = false;
         WarnedResumePids.Clear();
         WarnedEcoRestorePids.Clear();
         WarnedMinimalEco.Clear();
@@ -3956,6 +4722,10 @@ public static class Program
         // Low-level mouse hook coordinates and GetWindowRect are in physical pixels
         // for DPI-aware processes; without this they disagree on scaled displays.
         ProcessSuspenderApp.SetDpiAware();
+        // Must happen before any form/control is created (-t creates the picker
+        // dialog before the tray app is constructed).
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
 
         bool createdNew;
         using (Mutex m = new Mutex(true, "Local\\ProcessSuspender.SingleInstance", out createdNew))
@@ -3992,8 +4762,6 @@ public static class Program
                 }
             }
 
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new TrayApp(showSettings));
 
             ProcessSuspenderApp.Stop();

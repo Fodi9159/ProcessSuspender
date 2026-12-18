@@ -27,7 +27,8 @@ Right-click the tray icon:
 | Poll interval | 125 / 250 / 500 / 1000 ms |
 | Freeze mode | Suspend (0% CPU) or Eco low-power |
 | Appearance | Follow Windows / Light / Dark (also in Settings -> System) |
-| Settings... | Settings window (poll, auto-start, hotkeys, never-suspend list, locked windows) |
+| Auto-lock running games | Toggle automatic game detection: running games are locked for you, so minimizing/alt-tabbing suspends them |
+| Settings... | Settings window (poll, auto-start, game auto-detect, hotkeys, never-suspend list, locked windows) |
 | Show log | Settings window on the Log tab |
 | Open config folder | Reveals `%APPDATA%\ProcessSuspender` in Explorer |
 | Quit | Resumes all targets, exits |
@@ -63,6 +64,8 @@ All settings apply live from the Settings window - no restart needed.
 - `ProcessName` - process-name target (empty = window-lock mode)
 - `PollIntervalMs` - focus check interval (125-2000 ms, default 250)
 - `SuspendWhenMinimized` - freeze also when the game window is minimized
+- `AutoDetectGames` - automatically detect running games and lock them (default true).
+  See "Auto-lock running games" below.
 - `FreezeMode` - `"Suspend"` (NtSuspendProcess, ~0% CPU) or `"Eco"` (low-power:
   IDLE priority + EcoQoS + CPU cap, game keeps running). Switch in tray ->
   Freeze mode or Settings -> Behavior.
@@ -82,6 +85,28 @@ All settings apply live from the Settings window - no restart needed.
   `battleye`, `vgc`, `vgcmda`). Manage it in
   Settings -> Never suspend. Matches the process name, so services are covered by
   their host process (add `svchost` to whitelist all services in it).
+
+## Auto-lock running games
+
+With `AutoDetectGames` on (default), Process Suspender scans running processes every ~2 seconds
+and automatically locks any game it finds, so you do not need to press the lock hotkey or pick
+the window first. Auto-locked games behave exactly like manually locked windows: when they lose
+focus or are minimized they are suspended (or Eco-throttled), and they resume when you return.
+Entries appear in the Locked windows list marked `[auto]`.
+
+Detection combines two signals:
+
+- the executable path is inside a known game library (`steamapps\common`, `Epic Games`,
+  `GOG Games`, `XboxGames`, `Riot Games`, `EA Games`, `itch\apps`, ...),
+- or the window is a captionless fullscreen window covering its monitor (not maximized, not
+  minimized) in a process with a 3D graphics API loaded (Direct3D, OpenGL or Vulkan).
+
+Browsers, media players, chat/streaming apps and game launchers are excluded so fullscreen video
+never gets locked. The never-suspend list is always respected. If you manually unlock an
+auto-locked game (tray, Locked windows tab, or the lock hotkey), that process instance is left
+alone until it exits; a newly started instance can be detected again. Turning the feature off
+unlocks and resumes all auto-locked games (manual locks stay). Auto-locked games are not saved
+to `LockedProcesses` - they are re-detected on the next run.
 
 ## Never suspend list
 
@@ -125,15 +150,17 @@ button - the game stays frozen even though you are "looking at it". Process Susp
 watches the keyboard and mouse via low-level hooks (on a dedicated thread, so nothing the
 app's window or settings do can delay system input):
 
-- When you release **Alt+Tab** or **Win+Tab** after a switch involving the game, a background
-  worker checks where the shell actually landed: on the game, it is resumed; on another app,
-  nothing happens (the game stays frozen - true zero); switching away from the game and leaving
-  it ambiguous (desktop/shell) keeps it frozen, while switching toward it resumes the frozen
-  game once the shell has reported no foreground for ~120 ms (activation is stuck; a bare
+- Pressing **Alt+Tab** or **Win+Tab** does not freeze the game: it keeps running while the
+  switcher is open, so you can reach it. Once the gesture ends and the game is no longer in
+  front, the normal focus rule freezes it. On release, a background worker checks where the
+  shell actually landed: on the game, it is resumed; on another app, nothing more happens
+  (the game is frozen by the focus rule); switching away from the game and leaving it
+  ambiguous (desktop/shell) leaves it to the focus rule, while switching toward it resumes the
+  frozen game once the shell has reported no foreground for ~120 ms (activation is stuck; a bare
   transient NULL, which every ordinary switch passes through, is ignored so switching between
   other apps never blips the target), otherwise after a 300 ms grace, so the switch can land.
   Process Suspender never changes which window is in front - Alt+Tab always lands exactly
-  where you pointed it. Browsing the switcher with Alt held keeps the game frozen.
+  where you pointed it. Browsing the switcher with Alt held keeps the game running.
 - The same happens when you click the game's **taskbar button** or directly over the
   game window. Clicks are detected with a fast cached check so the mouse never lags;
   only the target's own button wakes it - clicks on other apps, the tray, clock or

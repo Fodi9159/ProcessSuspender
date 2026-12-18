@@ -168,6 +168,10 @@ public static class AppTheme
         string[] prefs = new string[] { "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI" };
         foreach (string name in prefs)
         {
+            // Font(familyName, ...) silently substitutes the generic sans-serif
+            // for a missing family, so check the installed list first; otherwise
+            // Windows 10 would never reach the "Segoe UI" fallback.
+            if (InstalledFontNames.Count > 0) { bool has; lock (InstalledFontNames) has = InstalledFontNames.Contains(name); if (!has) continue; }
             try
             {
                 Font f = new Font(name, size, style, GraphicsUnit.Point);
@@ -183,6 +187,21 @@ public static class AppTheme
 
     private static readonly System.Collections.Generic.Dictionary<string, Font> FontCache =
         new System.Collections.Generic.Dictionary<string, Font>();
+    private static readonly System.Collections.Generic.HashSet<string> InstalledFontNames = LoadInstalledFontNames();
+
+    private static System.Collections.Generic.HashSet<string> LoadInstalledFontNames()
+    {
+        var set = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using (System.Drawing.Text.InstalledFontCollection fonts = new System.Drawing.Text.InstalledFontCollection())
+            {
+                foreach (FontFamily f in fonts.Families) set.Add(f.Name);
+            }
+        }
+        catch { }
+        return set;
+    }
 
     public static Font UiFont(float size)
     {
@@ -242,14 +261,14 @@ public static class AppTheme
                 ApplyWindowChrome(form.Handle, dark);
             else
             {
+                bool requestedDark = dark;
                 form.HandleCreated += delegate(object s, EventArgs e)
                 {
                     try
                     {
                         Form f = s as Form;
                         if (f == null) return;
-                        bool d = IsDark(ProcessSuspenderApp.Config);
-                        ApplyWindowChrome(f.Handle, d);
+                        ApplyWindowChrome(f.Handle, requestedDark);
                     }
                     catch { }
                 };
@@ -440,6 +459,7 @@ public static class AppTheme
         if (c == Color.Gray) return true;
         if (c == SystemColors.GrayText) return true;
         if (c == SystemColors.ControlDark) return true;
+        if (c == LightSecondary || c == DarkSecondary) return true; // already themed hint
         return false;
     }
 
@@ -491,16 +511,8 @@ public static class AppTheme
             }
             if (c is HotkeyBox)
             {
-                HotkeyBox hb = (HotkeyBox)c;
-                bool empty = string.IsNullOrEmpty(hb.Combo);
-                c.BackColor = inputBack;
-                c.ForeColor = empty ? secondary : fore;
-                try
-                {
-                    hb.BorderStyle = BorderStyle.FixedSingle;
-                    hb.Font = UiFont(9f);
-                }
-                catch { }
+                ((HotkeyBox)c).ApplyThemeColors(dark);
+                try { ((HotkeyBox)c).Font = UiFont(9f); } catch { }
             }
             else if (c is TextBox)
             {
@@ -585,11 +597,11 @@ public static class AppTheme
             }
             else if (c is Panel)
             {
-                if (c.BackColor == SystemColors.Control || c.BackColor == Color.Empty)
-                    c.BackColor = page;
-                // Leave explicitly card/nav colored panels alone.
-                if (c.ForeColor == SystemColors.ControlText)
-                    c.ForeColor = fore;
+                // Plain Panels are page containers. A prior theme apply has
+                // already overwritten the default BackColor, so test for the
+                // old page colors too instead of only SystemColors.Control.
+                if (c.BackColor != Color.Transparent) c.BackColor = page;
+                c.ForeColor = fore;
             }
             else if (c.HasChildren)
             {

@@ -12,6 +12,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="System.Web.Extensions" />
     <Reference Include="UIAutomationClient" />
     <Reference Include="UIAutomationTypes" />
